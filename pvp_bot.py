@@ -41,12 +41,19 @@ class PVPAutomation:
         "custom": "_strategy_custom",
     }
 
-    def __init__(self, headless=False, allow_party=False, autoplay=False, strategy="balanced_skills", allowed_buttons=None):
+    def __init__(self, headless=False, allow_party=False, autoplay=False, strategy="balanced_skills", allowed_buttons=None, not_allowed_buttons=None):
         self.headless = headless
         self.autoplay = autoplay
         self.strategy = strategy
         self.allow_party = allow_party
         self.allowed_buttons = set(allowed_buttons or [])
+        self.not_allowed_buttons = set(not_allowed_buttons or [])
+        self.normalized_allowed_buttons = {
+            self._normalize_button_name(button) for button in self.allowed_buttons
+        }
+        self.normalized_not_allowed_buttons = {
+            self._normalize_button_name(button) for button in self.not_allowed_buttons
+        }
         self.browser = None
         self.page = None
         self.dashboard_url = "https://demonicscans.org/game_dash.php"
@@ -267,7 +274,7 @@ class PVPAutomation:
         await self.reload_page(_wait=2)
 
     async def check_tokens(self):
-        """Check if tokens > 0, wait 5 minutes if not"""
+        """Read Solo and Party tokens; Party may be absent at season start."""
         html = await self.get_page_html()
         soup = BeautifulSoup(html, 'html.parser')
 
@@ -278,18 +285,24 @@ class PVPAutomation:
         for pill in info_pills:
             if 'Tokens:' in pill.text:
                 token_element = pill.find('span')
+                if token_element is None:
+                    raise ValueError("Token value span not found on page")
                 try:
                     token_text = token_element.text.strip().split("/")[0].strip()  # Get the part before the slash
                     tokens = int(token_text)
                     token_list.append(tokens)
-                except ValueError as ex:
+                except ValueError:
                     logger.error(f"Could not parse token value: {token_element.text}")
+                    raise
 
 
         if not token_list:
             raise Exception("Token element not found on page")
-        if not len(token_list) == 2:
-            raise Exception(f"Expected two token element, found {len(token_list)}")
+        if len(token_list) == 1:
+            logger.info("Party tokens not available, skipping Party matchmaking")
+            token_list.append(0)
+        elif len(token_list) != 2:
+            raise Exception(f"Expected one or two token elements, found {len(token_list)}")
         return token_list
 
     async def find_and_click_match(self):
@@ -434,12 +447,14 @@ class PVPAutomation:
         return " ".join((value or "").strip().lower().split())
 
     def _button_allowed(self, button_name):
-        if self._normalize_button_name(button_name) == "slash":
+        normalized_name = self._normalize_button_name(button_name)
+        if normalized_name == "slash":
             return True
-        if not self.allowed_buttons:
+        if normalized_name in self.normalized_not_allowed_buttons:
+            return False
+        if not self.normalized_allowed_buttons:
             return True
-        normalized_allowed = {self._normalize_button_name(btn) for btn in self.allowed_buttons}
-        return self._normalize_button_name(button_name) in normalized_allowed
+        return normalized_name in self.normalized_allowed_buttons
 
     async def _get_skill_button_info(self, btn):
         text = (await btn.inner_text() or "").strip()
@@ -480,8 +495,14 @@ class PVPAutomation:
             self._last_used_skill_index = -1
 
         #skills goes from 1 to n, 0 is always slash, which is free and always allowed
+        if not buttons_info:
+            return None
 
         btns = buttons_info[1:] if buttons_info else buttons_info # Exclude Slash (index 0)
+        if not btns:
+            self.skills_counter[buttons_info[0]['skill_name']] += 1
+            return buttons_info[0]
+
         current_index = (self._last_used_skill_index + 1) % len(btns)   
         #Check cost for current index
         if btns[current_index]["cost"] > available_tokens:
@@ -609,11 +630,20 @@ async def main():
         default=[],
         help="Allowed skill buttons (space or comma separated). Slash is always allowed"
     )
+    parser.add_argument(
+        "--not-allowed-buttons",
+        nargs="*",
+        default=[],
+        help="Skill buttons to exclude (space or comma separated). Slash is always allowed"
+    )
     args = parser.parse_args(sys.argv[1:])
 
     allowed_buttons = set()
     for value in args.allowed_buttons:
         allowed_buttons.update(part.strip() for part in value.split(',') if part.strip())
+    not_allowed_buttons = set()
+    for value in args.not_allowed_buttons:
+        not_allowed_buttons.update(part.strip() for part in value.split(',') if part.strip())
 
     automation = PVPAutomation(
         headless=args.headless,
@@ -621,13 +651,15 @@ async def main():
         autoplay=args.autoplay,
         strategy=args.strategy,
         allowed_buttons=allowed_buttons,
+        not_allowed_buttons=not_allowed_buttons,
     )
 
     logger.info(
-        "Configuration: autoplay=%s strategy=%s allowed_buttons=%s",
+        "Configuration: autoplay=%s strategy=%s allowed_buttons=%s not_allowed_buttons=%s",
         args.autoplay,
         args.strategy,
         sorted(allowed_buttons) if allowed_buttons else "ALL (Slash always allowed)",
+        sorted(not_allowed_buttons) if not_allowed_buttons else "NONE",
     )
 
     # Run for max 100 iterations, or indefinitely if None

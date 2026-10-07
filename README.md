@@ -25,6 +25,7 @@ The bot now runs as a state-driven loop:
 2. Detect current page state from live HTML.
 3. If on PvP:
     - Read `Tokens` from `div.info-pill`.
+    - If Party tokens are absent (such as at season start), skip Party matchmaking and continue using Solo tokens, even with `--allow-party`.
     - If tokens are `0`, wait 60 seconds and check again.
     - If tokens are available, click solo matchmaking.
 4. If on match page:
@@ -97,6 +98,12 @@ Run bot play with explicit strategy and allowed buttons (Slash is always allowed
 python pvp_bot.py --strategy balanced_skills --allowed-buttons "Back Stab" "Power Slash"
 ```
 
+Exclude a specific skill while leaving all other skills available:
+
+```bash
+python pvp_bot.py --not-allowed-buttons "PowerPlay"
+```
+
 Strategy notes:
 
 - `balanced_skills`: Tries to use all available skills over time. Helpful for achievements.
@@ -108,6 +115,8 @@ Allowed buttons notes:
 - Example equivalent inputs:
    - `--allowed-buttons "Back Stab" "Power Slash"`
    - `--allowed-buttons "Back Stab,Power Slash"`
+- `--not-allowed-buttons` excludes matching skills while leaving other buttons available by default. It also accepts space-separated and comma-separated values.
+- If both allow and deny options are set, a button must be on the allow list and not on the deny list.
 - `Slash` is always allowed as a fallback.
 
 ## Selectors Used

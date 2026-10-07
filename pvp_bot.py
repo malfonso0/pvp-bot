@@ -7,8 +7,8 @@ import logging
 import random
 from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
-
-from enum import Enum,StrEnum
+from typing import ClassVar
+from enum import StrEnum
 # Setup logging
 logging.basicConfig(
     level=logging.INFO,
@@ -35,15 +35,17 @@ class ColorEnum(StrEnum):
 
 class PVPAutomation:
 
-    STRATEGY_HANDLERS = {
+
+    STRATEGY_HANDLERS:ClassVar[dict[str, str]] = {
         "balanced_skills": "_strategy_balanced_skills",
         "custom": "_strategy_custom",
     }
 
-    def __init__(self, headless=False, autoplay=False, strategy="balanced_skills", allowed_buttons=None):
+    def __init__(self, headless=False, allow_party=False, autoplay=False, strategy="balanced_skills", allowed_buttons=None):
         self.headless = headless
         self.autoplay = autoplay
         self.strategy = strategy
+        self.allow_party = allow_party
         self.allowed_buttons = set(allowed_buttons or [])
         self.browser = None
         self.page = None
@@ -75,6 +77,9 @@ class PVPAutomation:
         self.win_loss_counter=defaultdict(int)
         self.skills_counter = defaultdict(int)
 
+        self.solo_tokens = 0
+        self.party_tokens = 0
+        self.match_type=None # or "party"
 
     async def init_browser(self):
         """Initialize Playwright browser"""
@@ -93,12 +98,19 @@ class PVPAutomation:
 
     async def close_browser(self):
         """Close browser"""
+        if self.page:
+            await self.page.close()
+            self.page = None
         if self.browser:
             await self.browser.close()
+            self.browser = None  # Evita llamadas duplicadas en el futuro
             logger.info("Browser closed")
 
     async def login(self):
         """Navigate to dashboard first, then PVP page"""
+        if self.page is None:
+            logger.error("Page not initialized, cannot login")
+            return
         logger.info("Navigating to game dashboard...")
         await self.page.goto(self.dashboard_url)
         await self.page.wait_for_load_state("networkidle")
@@ -131,26 +143,47 @@ class PVPAutomation:
 
     async def get_page_html(self):
         """Get current page HTML"""
+        if not self.page:
+            logger.warning("Page not initialized, cannot reload")
+            return
         return await self.page.content()
+
+    async def reload_page(self, _wait=2):
+        if not self.page:
+            logger.warning("Page not initialized, cannot reload")
+            return
+        await self.page.reload()
+        await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
+        await asyncio.sleep(_wait) # Wait for status to change after reload
 
     async def get_page_state(self):
         """Determine current page state by checking what elements are available"""
         try:
             html = await self.get_page_html()
+            if not html:
+                logger.warning("Could not get page HTML, returning 'error_state'")
+                return 'error_state'
             soup = BeautifulSoup(html, 'html.parser')
 
-            # Check what's on the page
-            has_tokens = soup.select_one('div.info-pill:-soup-contains("Tokens")')
-            # Find the info-pill that contains "Tokens:" and get its span
             has_find_match = soup.select_one('button.js-matchmake[data-ladder="solo"]')
             has_continue_match = soup.find('a', string="Continue Solo Match")
-            # If on pvp page, check tokens and find match button
-            if has_tokens and (has_find_match or has_continue_match):
+            if has_find_match or has_continue_match:
+            # On pvp page, check tokens and find match button
+
+                try:
+                    solo_tokens, party_tokens = await self.check_tokens()
+                except Exception as e:
+                    logger.warning(f"Could not check tokens: {e}")
+                    return 'pvp_page_wait_for_tokens'
+
+                #Only update here because we know we are on pvp page, if we are on match page, we will not update tokens
+                self.solo_tokens = solo_tokens
+                self.party_tokens = party_tokens
                 # check tokens
-                if (tokens:= int(has_tokens.find('span').text.strip())) <= 0:
+                if solo_tokens <= 0 and (party_tokens <= 0 or not self.allow_party):
                     return 'pvp_page_wait_for_tokens'
                 else:
-                    logging.info("%s Tokens available, ready to find match", tokens)
+                    logging.info("Tokens available, ready to find match. Solo %d | Party %d", solo_tokens, party_tokens)
                     return 'pvp_page_find_match'
 
             # If not above case, then im on match page, check for autoplay button or back button
@@ -159,18 +192,26 @@ class PVPAutomation:
             quick_enemy_btn = soup.select_one('#fastEnemyBtn')
             status_badge = soup.select_one('#matchStatusBadge')
 
-            # here depends if we are in autoplay mode or bot mode, if bot mode, we will not click autoplay, but if autoplay is off, we will click it
-            if not self.autoplay and quick_enemy_btn and not quick_enemy_btn.text.lower().endswith("on"):
-                return 'match_fast_enemy'
+            ### PARTY... only autoplay for now
+            if self.allow_party and self.match_type=="party":
+                if autoplay_btn and not autoplay_btn.text.lower().endswith("on"):
+                    return 'match_page_autoplay'
+                else:
+                    logging.info("Autoplay is already ON for party match, skipping click")
 
-            # match page always autoplay button, if already on autoplay, skip it
-            if self.autoplay and autoplay_btn and not autoplay_btn.text.lower().endswith("on"):
-                # May need to check autoplay text
-                return 'match_page_autoplay'
+            else:
+                # here depends if we are in autoplay mode or bot mode, if bot mode, we will not click autoplay, but if autoplay is off, we will click it
+                if not self.autoplay and quick_enemy_btn and not quick_enemy_btn.text.lower().endswith("on"):
+                    return 'match_fast_enemy'
 
+                # match page always autoplay button, if already on autoplay, skip it
+                if self.autoplay and autoplay_btn and not autoplay_btn.text.lower().endswith("on"):
+                    # May need to check autoplay text
+                    return 'match_page_autoplay'
             #TODO: probably good to go back to in_progress_loop instead of comming here on every decision
 
             if status_badge:
+                logging.debug(f"Match status badge text: {status_badge.text.strip()}")
                 status = status_badge.text.strip().lower()
 
                 if 'in progress' in status:
@@ -190,7 +231,7 @@ class PVPAutomation:
         for attempt in range(max_attempts):
             try:
                 self.last_response_status = None
-                await self.page.click(selector)
+                await self.page.click(selector, timeout=5000)
                 await self.page.wait_for_load_state("domcontentloaded", timeout=10000)
                 if verbose:
                     logger.info(f"Click successful: {selector}")
@@ -201,9 +242,14 @@ class PVPAutomation:
                 if self.last_response_status and self.last_response_status >= 500:
                     logger.warning(f"Got HTTP {self.last_response_status}, reloading...")
                     try:
-                        await self.page.reload()
-                        await self.page.wait_for_load_state("domcontentloaded", timeout=10000)
-                        await asyncio.sleep(2)
+                        await self.reload_page(_wait=2)
+                    except Exception as reload_error:
+                        logger.warning(f"Reload failed: {reload_error}")
+                else:
+                    logger.warning(f"Click failed for {selector}, attempt {attempt + 1}/{max_attempts}")
+                    logging.info("self.last_response_status: %s", self.last_response_status)
+                    try:
+                        await self.reload_page(_wait=2)
                     except Exception as reload_error:
                         logger.warning(f"Reload failed: {reload_error}")
 
@@ -217,6 +263,8 @@ class PVPAutomation:
     async def wait_for_tokens(self):
         """Check if tokens > 0, wait 5 minutes if not"""
         await asyncio.sleep(1*60)  # Wait a bit before checking
+        logging.info("Waiting for tokens to be available...")
+        await self.reload_page(_wait=2)
 
     async def check_tokens(self):
         """Check if tokens > 0, wait 5 minutes if not"""
@@ -225,34 +273,52 @@ class PVPAutomation:
 
         # Find the info-pill that contains "Tokens:" and get its span
         info_pills = soup.find_all('div', class_='info-pill')
-        token_element = None
+        token_list = []
 
         for pill in info_pills:
             if 'Tokens:' in pill.text:
                 token_element = pill.find('span')
-                break
+                try:
+                    token_text = token_element.text.strip().split("/")[0].strip()  # Get the part before the slash
+                    tokens = int(token_text)
+                    token_list.append(tokens)
+                except ValueError as ex:
+                    logger.error(f"Could not parse token value: {token_element.text}")
 
-        if token_element:
-            try:
-                tokens = int(token_element.text.strip())
-                return tokens
-            except ValueError as ex:
-                logger.error(f"Could not parse token value: {token_element.text}")
-                raise ex
 
-        raise Exception("Token element not found on page")
+        if not token_list:
+            raise Exception("Token element not found on page")
+        if not len(token_list) == 2:
+            raise Exception(f"Expected two token element, found {len(token_list)}")
+        return token_list
 
     async def find_and_click_match(self):
         """Click on 'Find Solo Match' button"""
         #find in self.page
-        has_continue_match = await self.page.query_selector('a:has-text("Continue Solo Match")')
-        if has_continue_match:
+        has_continue_solo_match = await self.page.query_selector('a:has-text("Continue Solo Match")')
+        has_continue_party_match = await self.page.query_selector('a:has-text("Continue Party Match")')
+        result=False
+        if has_continue_solo_match and await has_continue_solo_match.is_visible():
             logger.info("Continue Solo Match button found, clicking it...")
-            if not await self.safe_click('a:has-text("Continue Solo Match")', max_attempts=3):
-                return False
-        else:
-            if not await self.safe_click('button.js-matchmake[data-ladder="solo"]', max_attempts=3):
-                return False
+            result = await self.safe_click('a:has-text("Continue Solo Match")', max_attempts=3)
+            self.match_type="solo"
+        # Need to add here a allow party martches
+        elif has_continue_party_match and self.allow_party and await has_continue_party_match.is_visible():
+            logger.info("Continue Party Match button found, clicking it...")
+            result = await self.safe_click('a:has-text("Continue Party Match")', max_attempts=3)
+            self.match_type="party"
+
+
+        elif self.solo_tokens > 0:
+            result = await self.safe_click('button.js-matchmake[data-ladder="solo"]', max_attempts=3)
+            self.match_type="solo"
+        elif self.party_tokens > 0 and self.allow_party:
+            result = await self.safe_click('button.js-matchmake[data-ladder="party"]', max_attempts=3)
+            self.match_type="party"
+
+        if not result:
+            logging.warning("No match buttons available to click, waiting for tokens...")
+            return result
 
         try:
             await self.page.wait_for_load_state("networkidle")
@@ -276,14 +342,14 @@ class PVPAutomation:
         allowed_buttons = [btn for btn in self.available_buttons if self._button_allowed(await btn.inner_text())]
         buttons_info = []
         for btn in allowed_buttons:
-            buttons_info.append(await self._get_button_info(btn))
+            buttons_info.append(await self._get_skill_button_info(btn))
         self.buttons_info = buttons_info  # Store for later use in bot_play
 
     async def back_to_pvp(self):
         """Click back button to return to PVP page"""
 
         has_continue_btn = await self.page.query_selector('#continueRewardsBtn')
-
+        has_back_btn = await self.page.query_selector('a.back-btn')
         # need to check the visibility of the continue button, if visible, click it first
         if has_continue_btn and await has_continue_btn.is_visible():
             logger.info(f"{ColorEnum.GOLD}{'='*20} MATCH WON {'='*20}{ColorEnum.RESET}")
@@ -292,11 +358,18 @@ class PVPAutomation:
         else:
             logger.info(f"{ColorEnum.RED}{'='*20} MATCH LOST {'='*20}{ColorEnum.RESET}")
             self.win_loss_counter['loss'] += 1
-        return await self.safe_click('a.back-btn', max_attempts=3)
+        if has_back_btn and await has_back_btn.is_visible():
+            return await self.safe_click('a.back-btn', max_attempts=3)
+        else:
+            logger.warning("Back button not found, reloading PVP page...")
+            await self.page.goto(self.pvp_url)
+            await self.page.wait_for_load_state("networkidle")
+            await asyncio.sleep(2)  # Wait a bit for any redirects or page loads
+            return True
 
     async def match_in_progress(self, max_wait_seconds=600):
         """Wait for match to finish by monitoring matchStatusBadge"""
-        if self.autoplay:
+        if self.autoplay or self.match_type == "party":
             logger.info("Waiting for match to finish...")
             return await asyncio.sleep(random.randint(5,10))
 
@@ -319,16 +392,16 @@ class PVPAutomation:
 
                 # Determine current state
                 last_state=None
+                self.match_type=None
                 while True:
                     state = await self.get_page_state()
                     if state!= last_state:
                         last_state=state
-                        logger.info(f"Current state: {state}")
+                        logger.info(f"Current state: {state} | PVP type: {self.match_type}")
                     action = self.state_dict.get(state, None)
                     if action is None:
                         logger.warning(f"No action defined for state: {state}, reloading page...")
-                        await self.page.reload()
-                        await self.page.wait_for_load_state("domcontentloaded")
+                        await self.reload_page(_wait=5)
                         continue
                     _ = await action()
                     await self.page.wait_for_load_state("domcontentloaded")
@@ -368,7 +441,7 @@ class PVPAutomation:
         normalized_allowed = {self._normalize_button_name(btn) for btn in self.allowed_buttons}
         return self._normalize_button_name(button_name) in normalized_allowed
 
-    async def _get_button_info(self, btn):
+    async def _get_skill_button_info(self, btn):
         text = (await btn.inner_text() or "").strip()
         skill_name = text.splitlines()[0].strip() if text else ""
 
@@ -414,7 +487,7 @@ class PVPAutomation:
         if btns[current_index]["cost"] > available_tokens:
             # if not enough.. use slash which is free
             logger.info(f"Not enough tokens for '{btns[current_index]['skill_name']}' (cost {btns[current_index]['cost']})")
-            self.skills_counter[buttons_info['skill_name']] += 1
+            self.skills_counter[buttons_info[0]['skill_name']] += 1
             return buttons_info[0]
 
         # if enough, use the skill and update last used index
@@ -455,22 +528,19 @@ class PVPAutomation:
         side,slot= None, None
         if turn_side_element:
             text = (await turn_side_element.text_content() or "").strip().lower()
-            side, *rest, slot = text.split(' ')
+            side, *_, slot = text.split(' ')
         return side, slot
 
     async def get_available_skill_buttons(self):
         """Get all available skill buttons on the match page"""
         skill_buttons = await self.page.query_selector_all('button.skillCard')
-        available_buttons = []
-        for btn in skill_buttons:
-            available_buttons.append(btn)
-        return available_buttons
+        return skill_buttons
 
     async def bot_play(self, verbose=False):
         """This will run live match! pressing the attack button when ready, and waiting for the match to finish"""
 
         available_tokens, available_resources = await self.get_resources()
-        turn, side = await self.get_turn_side()
+        turn, _ = await self.get_turn_side()
         attack_btn = await self.page.query_selector('#attackBtn')
 
         if not self.buttons_info:
@@ -519,6 +589,9 @@ async def main():
         action="store_true",
         help="Run browser in headless mode"
     )
+    parser.add_argument("--allow-party", action="store_true",
+                        help="Allow party matches if tokens are available"
+    )
     parser.add_argument(
         "--autoplay",
         action="store_true",
@@ -544,6 +617,7 @@ async def main():
 
     automation = PVPAutomation(
         headless=args.headless,
+        allow_party=args.allow_party,
         autoplay=args.autoplay,
         strategy=args.strategy,
         allowed_buttons=allowed_buttons,

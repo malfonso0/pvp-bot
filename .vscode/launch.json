@@ -14,7 +14,8 @@
             "args": [
                 "--strategy=balanced_skills",
                 // "--allowed-buttons=BackStab"
-                // "--autoplay"
+                "--autoplay",
+                "--allow-party"
             ]
         }
     ]

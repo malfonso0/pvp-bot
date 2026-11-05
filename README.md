@@ -106,7 +106,7 @@ python pvp_bot.py --not-allowed-buttons "PowerPlay"
 
 Strategy notes:
 
-- `balanced_skills`: Tries to use all available skills over time. Helpful for achievements.
+- `balanced_skills`: Rotates through allowed non-Slash skills in order for equal usage. Keeps the next skill pending and uses Slash until its token/resource costs are met and its button is visible and enabled. Slash does not advance the rotation. Full-resource requirements rely on the game's enabled state; unknown resources keep resource-dependent skills pending. Button metadata and resources are refreshed each turn.
 - `custom`: Placeholder strategy for future rules. Currently redirects to `balanced_skills`.
 
 Allowed buttons notes:
@@ -116,8 +116,20 @@ Allowed buttons notes:
    - `--allowed-buttons "Back Stab" "Power Slash"`
    - `--allowed-buttons "Back Stab,Power Slash"`
 - `--not-allowed-buttons` excludes matching skills while leaving other buttons available by default. It also accepts space-separated and comma-separated values.
+- Filters match the full skill name (the first line of the button), ignoring case and whitespace, not costs or other button details. Use `Black Sky Volley` to exclude that skill; `Sky Volley` does not match it.
 - If both allow and deny options are set, a button must be on the allow list and not on the deny list.
-- `Slash` is always allowed as a fallback.
+- `Slash` is always allowed as a fallback, but is excluded from the balanced rotation and skill-usage counters.
+
+Bot-play logging:
+
+- A `==================== TURN | ... ====================` header shows the full `#turnMeta` text whenever it changes, including during readiness/selection rechecks. Repeated polls in the same displayed turn do not repeat the header. Headers reset each match; they reflect observed page changes, not an invented turn number (transitions between polls can be missed).
+- After opening or reusing the modal, bot-play waits for Slash to become visible and enabled before reading skills/resources. This handles delayed selector updates without advancing the rotation; a readiness timeout logs the observed turn and retries next iteration.
+- If the pending skill and Slash are unavailable, bot-play keeps the rotation unchanged and retries on the next loop; this does not deliberately skip the turn. Hidden and disabled buttons are logged separately.
+- If `#skillsModal` is already visible, bot-play reuses it instead of clicking Attack again. Visibility is checked directly, since the modal can intercept clicks even with `aria-hidden="true"`.
+- Bot-play requires an `allied` turn before opening skills, rechecks after opening the selector, and checks again before clicking a skill. Enemy or unknown turns wait without clicking.
+- Attack-button logs distinguish missing, hidden, disabled, and visible/enabled states, with the observed turn and slot. These are snapshots; the page may change before the next check or click.
+- A failed attack click stops skill selection for that iteration. `Used skill` is logged only after a successful skill-button click, not as confirmation that the server applied the skill.
+- Resources are read from `#advancedResourceValue`, using the current value for displays such as `8/100`. A missing or unreadable counter is logged as `unavailable`, with a warning identifying the selector or unparseable text, rather than silently reporting zero.
 
 ## Selectors Used
 

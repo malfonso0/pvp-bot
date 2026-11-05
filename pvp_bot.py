@@ -5,8 +5,9 @@ import sys
 import os
 import logging
 import random
+import re
 from bs4 import BeautifulSoup
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 from typing import ClassVar
 from enum import StrEnum
 # Setup logging
@@ -87,6 +88,7 @@ class PVPAutomation:
         self.solo_tokens = 0
         self.party_tokens = 0
         self.match_type=None # or "party"
+        self._last_turn_header = None
 
     async def init_browser(self):
         """Initialize Playwright browser"""
@@ -352,10 +354,11 @@ class PVPAutomation:
 
     async def get_buttons_info(self):
         self.available_buttons = await self.get_available_skill_buttons()
-        allowed_buttons = [btn for btn in self.available_buttons if self._button_allowed(await btn.inner_text())]
         buttons_info = []
-        for btn in allowed_buttons:
-            buttons_info.append(await self._get_skill_button_info(btn))
+        for btn in self.available_buttons:
+            button_info = await self._get_skill_button_info(btn)
+            if self._button_allowed(button_info["skill_name"]):
+                buttons_info.append(button_info)
         self.buttons_info = buttons_info  # Store for later use in bot_play
 
     async def back_to_pvp(self):
@@ -406,6 +409,7 @@ class PVPAutomation:
                 # Determine current state
                 last_state=None
                 self.match_type=None
+                self._last_turn_header = None
                 while True:
                     state = await self.get_page_state()
                     if state!= last_state:
@@ -490,32 +494,50 @@ class PVPAutomation:
 
 
     async def _strategy_balanced_skills(self, buttons_info, available_tokens, resource=0):
-        # adds dinamic attrs, for balanced strategy only
         if not hasattr(self, "_last_used_skill_index"):
             self._last_used_skill_index = -1
 
-        #skills goes from 1 to n, 0 is always slash, which is free and always allowed
         if not buttons_info:
             return None
 
-        btns = buttons_info[1:] if buttons_info else buttons_info # Exclude Slash (index 0)
-        if not btns:
-            self.skills_counter[buttons_info[0]['skill_name']] += 1
-            return buttons_info[0]
+        btns = [
+            info for info in buttons_info
+            if self._normalize_button_name(info["skill_name"]) != "slash"
+        ]
+        candidates = []
+        if btns:
+            index = (self._last_used_skill_index + 1) % len(btns)
+            candidates.append((index, btns[index]))
+        candidates.extend(
+            (None, info) for info in buttons_info
+            if self._normalize_button_name(info["skill_name"]) == "slash"
+        )
 
-        current_index = (self._last_used_skill_index + 1) % len(btns)   
-        #Check cost for current index
-        if btns[current_index]["cost"] > available_tokens:
-            # if not enough.. use slash which is free
-            logger.info(f"Not enough tokens for '{btns[current_index]['skill_name']}' (cost {btns[current_index]['cost']})")
-            self.skills_counter[buttons_info[0]['skill_name']] += 1
-            return buttons_info[0]
+        for index, info in candidates:
+            if info["cost"] > available_tokens:
+                logger.info("Not enough tokens for '%s' (cost %s); keeping skill pending",
+                            info["skill_name"], info["cost"])
+                continue
+            resource_cost = info.get("resource_cost", 0)
+            needs_resource = resource_cost > 0 or info.get("requires_full_resource", False)
+            if needs_resource and (resource is None or resource < resource_cost):
+                logger.info("Not enough resources or resource count unavailable for '%s' (cost %s); keeping skill pending",
+                            info["skill_name"], resource_cost)
+                continue
+            if not await info["button"].is_visible():
+                logger.info("Skill '%s' is hidden; waiting for availability", info["skill_name"])
+                continue
+            if not await info["button"].is_enabled():
+                logger.info("Skill '%s' is disabled; waiting for availability", info["skill_name"])
+                continue
+            if index is not None:
+                self._last_used_skill_index = index
+                self.skills_counter[info["skill_name"]] += 1
+            return info
 
-        # if enough, use the skill and update last used index
-        self._last_used_skill_index = current_index
-        # logger.info(f"Choosing skill '{btns[current_index]['skill_name']}' with cost {btns[current_index]['cost']}")
-        self.skills_counter[btns[current_index]['skill_name']] += 1
-        return btns[current_index]
+        logger.info("Pending skill and Slash fallback unavailable with %s tokens; waiting for page update",
+                    available_tokens)
+        return None
 
     async def _strategy_custom(self, buttons_info, available_tokens, resource=0):
         # Placeholder behavior until custom strategy rules are implemented.
@@ -523,9 +545,9 @@ class PVPAutomation:
         return await self._strategy_balanced_skills(buttons_info, available_tokens, resource)
 
     async def get_resources(self):
-        """Get current tokens and resource values"""
+        """Get tokens and the current resource count, or None if unreadable."""
         tokens_element = await self.page.query_selector('#myTokens')
-        resource_element = await self.page.query_selector('#myResource')
+        resource_element = await self.page.query_selector('#advancedResourceValue')
 
         available_tokens = 0
         if tokens_element:
@@ -534,12 +556,17 @@ class PVPAutomation:
             except ValueError:
                 logger.warning("Could not parse token count from #myTokens")
 
-        resource = 0
-        if resource_element:
+        resource = None
+        if resource_element is None:
+            logger.warning("#advancedResourceValue not found; resource count is unavailable (not zero)")
+        else:
             resource_text = (await resource_element.text_content() or "").strip()
-            digits_only = "".join(ch for ch in resource_text if ch.isdigit())
-            if digits_only:
-                resource = int(digits_only)
+            current_value = re.search(r"[0-9]+", resource_text.split("/", 1)[0])
+            if current_value:
+                resource = int(current_value.group())
+            else:
+                logger.warning("Could not parse resource count from #advancedResourceValue text %r; resource count is unavailable",
+                               resource_text)
 
         return available_tokens, resource
 
@@ -547,9 +574,17 @@ class PVPAutomation:
         """Get current turn side (player or enemy)"""
         turn_side_element = await self.page.query_selector('#turnMeta')
         side,slot= None, None
+        turn_text = ""
         if turn_side_element:
-            text = (await turn_side_element.text_content() or "").strip().lower()
-            side, *_, slot = text.split(' ')
+            turn_text = " ".join((await turn_side_element.text_content() or "").split())
+            parts = turn_text.lower().split()
+            if parts:
+                side = parts[0]
+                slot = parts[-1] if len(parts) > 1 else None
+        header = turn_text or "UNKNOWN (#turnMeta missing or empty)"
+        if header.lower() != self._last_turn_header:
+            logger.info("==================== TURN | %s ====================", header)
+            self._last_turn_header = header.lower()
         return side, slot
 
     async def get_available_skill_buttons(self):
@@ -560,40 +595,81 @@ class PVPAutomation:
     async def bot_play(self, verbose=False):
         """This will run live match! pressing the attack button when ready, and waiting for the match to finish"""
 
-        available_tokens, available_resources = await self.get_resources()
-        turn, _ = await self.get_turn_side()
-        attack_btn = await self.page.query_selector('#attackBtn')
+        turn, slot = await self.get_turn_side()
+        if self._normalize_button_name(turn) != "allied":
+            logger.info("Waiting for allied turn (turn=%s, slot=%s); not opening skills", turn, slot)
+            await asyncio.sleep(0.5)
+            return False
+        skills_modal = await self.page.query_selector('#skillsModal')
+        if skills_modal is not None and await skills_modal.is_visible():
+            logger.info("Skills modal is already visible; selecting a skill without clicking Attack")
+        else:
+            attack_btn = await self.page.query_selector('#attackBtn')
 
-        if not self.buttons_info:
-            await self.get_buttons_info()
+            if attack_btn is None:
+                logger.warning("Attack button not found (turn=%s, slot=%s); waiting for page update...", turn, slot)
+                await asyncio.sleep(0.5)
+                return False
 
-        if 'allied' in (turn or '').lower() and not await attack_btn.is_enabled():
-            logger.info("Waiting for turn to be 'Allied' and attack button to be enabled...")
-            await asyncio.sleep(1)
+            if not await attack_btn.is_visible():
+                logger.info("Attack button is hidden (turn=%s, slot=%s); waiting for page update...", turn, slot)
+                await asyncio.sleep(0.5)
+                return False
+
+            if not await attack_btn.is_enabled():
+                logger.info("Attack button is disabled (turn=%s, slot=%s); waiting for page update...", turn, slot)
+                await asyncio.sleep(0.5)
+                return False
+
+            logger.info("Attack button is visible and enabled (turn=%s, slot=%s), clicking it...", turn, slot)
+            if not await self.safe_click('#attackBtn', max_attempts=3):
+                logger.error("Failed to click attack button; skipping skill selection")
+                return False
+            await self.page.wait_for_load_state("domcontentloaded")
+
+        slash_button = self.page.locator("#skillsModal button.skillCard").filter(
+            has_text=re.compile(r"^\s*Slash\s*(?:\n|$)", re.IGNORECASE)
+        ).first
+        try:
+            await expect(slash_button).to_be_visible(timeout=3000)
+            await expect(slash_button).to_be_enabled(timeout=3000)
+        except AssertionError:
+            turn, slot = await self.get_turn_side()
+            logger.warning("Skills selector did not become ready: Slash is not visible/enabled "
+                           "(turn=%s, slot=%s); retrying next iteration", turn, slot)
             return False
 
-        if not attack_btn or not await attack_btn.is_enabled():
-            logger.info("Attack button is not enabled, waiting for next turn...")
+        turn, slot = await self.get_turn_side()
+        if self._normalize_button_name(turn) != "allied":
+            logger.info("Turn changed after attack (turn=%s, slot=%s); not selecting a skill", turn, slot)
             await asyncio.sleep(0.5)
             return False
 
-        #turn should be 'Allied'
-        if verbose:
-            logger.info("Attack button is enabled, clicking it...")
-        await self.safe_click('#attackBtn', max_attempts=3)
-        await self.page.wait_for_load_state("domcontentloaded")
-        await asyncio.sleep(0.5)  # Wait a bit for any redirects or page loads
+        await self.get_buttons_info()
+        available_tokens, available_resources = await self.get_resources()
 
-
-        logging.info(f"{ColorEnum.GREEN}Available tokens: {available_tokens}, Available resources: {available_resources}{ColorEnum.RESET}")
+        resource_display = available_resources if available_resources is not None else "unavailable"
+        logging.info(f"{ColorEnum.GREEN}Available tokens: {available_tokens}, Available resources: {resource_display}{ColorEnum.RESET}")
         selected_button = await self.strategy_handler(self.buttons_info, available_tokens, available_resources)
 
+        turn, slot = await self.get_turn_side()
+        if self._normalize_button_name(turn) != "allied":
+            logger.info("Turn changed during skill selection (turn=%s, slot=%s); not clicking a skill", turn, slot)
+            await asyncio.sleep(0.5)
+            return False
+
         if selected_button is None:
-            logger.error("No skill buttons available to click, skipping turn")
+            if not self.buttons_info:
+                logger.warning("No allowed skill buttons found in skills modal; check page and button filters")
+            else:
+                logger.info("No usable skill selected; keeping rotation pending and retrying next iteration")
+            await asyncio.sleep(0.5)
             return False
 
         # use button data-skill-id or data-skill attribute to click the button
-        await self.safe_click(f"button[data-skill-id='{selected_button['skill_id']}']", max_attempts=3)
+        if not await self.safe_click(f"button[data-skill-id='{selected_button['skill_id']}']", max_attempts=3):
+            logger.error("Failed to click skill '%s'", selected_button['skill_name'])
+            return False
         logger.info(f"Used skill '{selected_button['skill_name']}'")# with cost {selected_button['cost']} and resource cost {selected_button['resource_cost']}
         await self.page.wait_for_load_state("domcontentloaded")
         await asyncio.sleep(0.5)  # Wait a bit for any redirects or page loads

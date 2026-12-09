@@ -123,8 +123,8 @@ class PVPAutomation:
                     await self.playwright.stop()
                     self.playwright = None
 
-    async def login(self):
-        """Navigate to dashboard first, then PVP page"""
+    async def login(self, destination_url: str | None = None):
+        """Navigate to dashboard first, then the requested battle mode."""
         if self.page is None:
             logger.error("Page not initialized, cannot login")
             return
@@ -151,12 +151,13 @@ class PVPAutomation:
         else:
             logger.info("No credentials in ENV, assuming already logged in or session active")
         await asyncio.sleep(2)  # Wait a bit for any redirects or page loads
-        # Now navigate to PVP page
-        logger.info("Navigating to PVP page...")
-        await self.page.goto(self.pvp_url)
+        # Default to PvP so existing callers keep their navigation flow.
+        destination_url = destination_url or self.pvp_url
+        logger.info("Navigating to battle page: %s", destination_url)
+        await self.page.goto(destination_url)
         await self.page.wait_for_load_state("networkidle")
         await asyncio.sleep(1)  # Wait a bit for any redirects or page loads
-        logger.info("Navigated to PVP page")
+        logger.info("Navigated to battle page")
 
     async def get_page_html(self):
         """Get current page HTML"""

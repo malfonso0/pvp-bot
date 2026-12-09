@@ -132,7 +132,52 @@ Bot-play logging:
 - A failed attack click stops skill selection for that iteration. `Used skill` is logged only after a successful skill-button click, not as confirmation that the server applied the skill.
 - Resources are read from `#advancedResourceValue`, using the current value for displays such as `8/100`. A missing or unreadable counter is logged as `unavailable`, with a warning identifying the selector or unparseable text, rather than silently reporting zero.
 
-## Selectors Used
+## PvE Boss Bot
+
+Run the separate boss bot with the boss battle id and a required **total**
+damage target:
+
+```powershell
+python pve_bot.py --battle-id=583580382 --target-damage=1,920,000,000,000 --headless
+```
+
+`--battle-id` is the number after `id=` in the battle URL
+(`https://demonicscans.org/battle.php?id=583580382`).
+Target damage accepts comma/period/space-grouped whole numbers, or `M`/`B`
+shorthand (case-insensitive), such as `10M`, `8B`, or `1.5M`.
+
+- Reuses the PvP bot's browser setup, dashboard sign-in (`GAME_USERNAME` /
+  `GAME_PASSWORD`), HTML reads, reload helper, and browser/Playwright cleanup.
+  As with PvP, environment variables must already be set; the script does not
+  automatically load `.env`. Without a successful automatic login, sign in and
+  join the battle in the visible browser within two minutes. `--headless` needs
+  working environment credentials and an already accessible battle.
+- Reads your `DMG` from `#yourDamageValue`, not leaderboard or monster damage.
+  Stops at or above the target, including damage you already dealt. The last
+  attack can overshoot the target.
+- Closes visible information popups (their `Close` / `×` button) before each
+  action. The always-present chat and drawer `✕` buttons are left alone.
+- If dead, uses `#usePotionBtn` (`user_heal_potion.php`) and waits for the page
+  reload to show higher HP.
+- Otherwise, if stamina is below 200, opens the Battle Consumables drawer
+  (`#openBattleDrawerBtn`), sets the **Large Stamina Potion** quantity to 1,
+  accepts only the `Use 1x Large Stamina Potion?` confirmation, and waits for the
+  `use_item.php` success and reload to show higher stamina. It never falls back
+  to Small/Full/Adventurer potions and stops when Large potions run out.
+- At 200 stamina or more, uses Legendary Slash (`.attack-btn[data-skill-id="-4"]`).
+- Stops when the boss dies, a counter is unreadable, a heal/potion fails, a
+  consuming action cannot be confirmed, or Legendary Slash fails 3 times in a
+  row. It does not retry consuming clicks, auto-join battles, claim loot, or
+  switch bosses. Stop manually with Ctrl+C.
+- Waits at least one second between confirmed actions (`--interval`, default 1.2).
+- Holds automatic potion reloads until the response body has been read, avoiding
+  Chromium's `Network.getResponseBody: No resource with given identifier found`
+  race. Potion clicks are still never retried.
+
+From VS Code, use the **PvE Boss Bot** launch configuration, which loads `.env`
+(edit its `--battle-id` and `--target-damage` arguments first).
+
+## PvP Selectors
 
 Current selectors in code:
 

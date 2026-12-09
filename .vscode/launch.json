@@ -17,6 +17,18 @@
                 "--autoplay",
                 "--allow-party"
             ]
+        },
+        {
+            "name": "PvE Boss Bot",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/pve_bot.py",
+            "console": "integratedTerminal",
+            "envFile": "${workspaceFolder}/.env",
+            "args": [
+                "--battle-id=583580382",
+                "--target-damage=1,920,000,000,000"
+            ]
         }
     ]
 }

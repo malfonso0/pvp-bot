@@ -6,6 +6,10 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+- Fixed PvE potion reloads racing response-body reads and stopping the bot with Chromium's `Network.getResponseBody` error; consuming clicks are still not retried.
+- PvE boss target damage accepts `M` (million) and `B` (billion) shorthand, including decimal values such as `1.5M`.
+- Added `pve_bot.py` for target-damage boss battles (`--battle-id`, `--target-damage`): Legendary Slash, heal potion on death, exactly one Large Stamina Potion from the Battle Consumables drawer when stamina is below 200, popup dismissal, and confirmed-action stopping. Added a `PvE Boss Bot` VS Code launch configuration.
+- Reused PvP browser/login/page helpers for PvE; login now accepts an optional destination while preserving the default PvP flow.
 - Fixed stale skill-button handles during modal DOM replacement by using skill-ID-based live locators, with logged retries if buttons disappear during selection.
 - Stop the Playwright driver during browser cleanup to prevent unclosed subprocess/pipe errors on Windows.
 - Changed match-mode CLI behavior to use `--autoplay` for autoplay mode; bot-play is now the default when the flag is not provided.

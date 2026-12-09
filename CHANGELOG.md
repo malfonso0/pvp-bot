@@ -6,6 +6,8 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+- Fixed stale skill-button handles during modal DOM replacement by using skill-ID-based live locators, with logged retries if buttons disappear during selection.
+- Stop the Playwright driver during browser cleanup to prevent unclosed subprocess/pipe errors on Windows.
 - Changed match-mode CLI behavior to use `--autoplay` for autoplay mode; bot-play is now the default when the flag is not provided.
 - Updated examples and debug launch configuration to reflect the new default bot-play + optional `--autoplay` flow.
 - Added bot-play runtime mode controls with strategy and skill filtering flags: `--strategy` and `--allowed-buttons`.

@@ -124,6 +124,7 @@ Bot-play logging:
 
 - A `==================== TURN | ... ====================` header shows the full `#turnMeta` text whenever it changes, including during readiness/selection rechecks. Repeated polls in the same displayed turn do not repeat the header. Headers reset each match; they reflect observed page changes, not an invented turn number (transitions between polls can be missed).
 - After opening or reusing the modal, bot-play waits for Slash to become visible and enabled before reading skills/resources. This handles delayed selector updates without advancing the rotation; a readiness timeout logs the observed turn and retries next iteration.
+- Skill buttons use live locators keyed by `data-skill-id` (or `data-skill`), so replacing or reordering the modal's DOM does not leave stale element handles. If a skill disappears during selection, a timeout is logged and selection retries next iteration without advancing the rotation.
 - If the pending skill and Slash are unavailable, bot-play keeps the rotation unchanged and retries on the next loop; this does not deliberately skip the turn. Hidden and disabled buttons are logged separately.
 - If `#skillsModal` is already visible, bot-play reuses it instead of clicking Attack again. Visibility is checked directly, since the modal can intercept clicks even with `aria-hidden="true"`.
 - Bot-play requires an `allied` turn before opening skills, rechecks after opening the selector, and checks again before clicking a skill. Enemy or unknown turns wait without clicking.
@@ -158,6 +159,8 @@ If the game UI changes, update selectors in `pvp_bot.py`.
    Verify token display is still inside an `info-pill` block with `Tokens` label.
 - Login does not submit:
    Check login selectors in `login()` (`input[name="email"]`, `input[name="password"]`, `input[name="submit"]`).
+- `ElementHandle.is_enabled: Element is not attached to the DOM`:
+   Update to the live skill-locator implementation; it re-resolves buttons after modal updates. Browser shutdown also stops the Playwright driver to avoid unclosed subprocess/pipe errors on Windows.
 
 ## Notes
 

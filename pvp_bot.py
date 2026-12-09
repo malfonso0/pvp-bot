@@ -7,7 +7,7 @@ import logging
 import random
 import re
 from bs4 import BeautifulSoup
-from playwright.async_api import async_playwright, expect
+from playwright.async_api import async_playwright, expect, Locator, Playwright, TimeoutError as PlaywrightTimeoutError
 from typing import ClassVar
 from enum import StrEnum
 # Setup logging
@@ -57,6 +57,7 @@ class PVPAutomation:
         }
         self.browser = None
         self.page = None
+        self.playwright: Playwright | None = None
         self.dashboard_url = "https://demonicscans.org/game_dash.php"
         self.pvp_url = "https://demonicscans.org/pvp.php"
         self.last_response_status = None
@@ -92,8 +93,8 @@ class PVPAutomation:
 
     async def init_browser(self):
         """Initialize Playwright browser"""
-        playwright = await async_playwright().start()
-        self.browser = await playwright.chromium.launch(headless=self.headless)
+        self.playwright = await async_playwright().start()
+        self.browser = await self.playwright.chromium.launch(headless=self.headless)
         self.page = await self.browser.new_page()
 
         # Track response status codes
@@ -107,13 +108,20 @@ class PVPAutomation:
 
     async def close_browser(self):
         """Close browser"""
-        if self.page:
-            await self.page.close()
-            self.page = None
-        if self.browser:
-            await self.browser.close()
-            self.browser = None  # Evita llamadas duplicadas en el futuro
-            logger.info("Browser closed")
+        try:
+            if self.page:
+                await self.page.close()
+                self.page = None
+        finally:
+            try:
+                if self.browser:
+                    await self.browser.close()
+                    self.browser = None
+                    logger.info("Browser closed")
+            finally:
+                if self.playwright:
+                    await self.playwright.stop()
+                    self.playwright = None
 
     async def login(self):
         """Navigate to dashboard first, then PVP page"""
@@ -464,9 +472,11 @@ class PVPAutomation:
         text = (await btn.inner_text() or "").strip()
         skill_name = text.splitlines()[0].strip() if text else ""
 
-        skill_id_raw = await btn.get_attribute('data-skill-id')
+        skill_id_attribute = 'data-skill-id'
+        skill_id_raw = await btn.get_attribute(skill_id_attribute)
         if skill_id_raw is None:
-            skill_id_raw = await btn.get_attribute('data-skill')
+            skill_id_attribute = 'data-skill'
+            skill_id_raw = await btn.get_attribute(skill_id_attribute)
 
         skill_id = None
         if skill_id_raw is not None:
@@ -487,6 +497,7 @@ class PVPAutomation:
             "button": btn,
             "skill_name": skill_name,
             "skill_id": skill_id,
+            "skill_id_attribute": skill_id_attribute,
             "cost": cost,
             "resource_cost": resource_cost,
             "requires_full_resource": requires_full_resource,
@@ -587,9 +598,25 @@ class PVPAutomation:
             self._last_turn_header = header.lower()
         return side, slot
 
-    async def get_available_skill_buttons(self):
+    async def get_available_skill_buttons(self) -> list[Locator]:
         """Get all available skill buttons on the match page"""
-        skill_buttons = await self.page.query_selector_all('button.skillCard')
+        if self.page is None:
+            raise RuntimeError("Page not initialized, cannot read skill buttons")
+        selectors = await self.page.locator('button.skillCard').evaluate_all("""
+            buttons => buttons.map(button => {
+                const attribute = button.hasAttribute('data-skill-id')
+                    ? 'data-skill-id' : 'data-skill';
+                const id = button.getAttribute(attribute);
+                return id === null ? null
+                    : `button.skillCard[${attribute}=${JSON.stringify(id)}]`;
+            })
+        """)
+        skill_buttons = []
+        for selector in selectors:
+            if selector is None:
+                logger.warning("Skill button has no data-skill-id or data-skill; cannot track it across DOM updates")
+                continue
+            skill_buttons.append(self.page.locator(selector))
         return skill_buttons
 
     async def bot_play(self, verbose=False):
@@ -645,12 +672,19 @@ class PVPAutomation:
             await asyncio.sleep(0.5)
             return False
 
-        await self.get_buttons_info()
-        available_tokens, available_resources = await self.get_resources()
+        try:
+            await self.get_buttons_info()
+            available_tokens, available_resources = await self.get_resources()
 
-        resource_display = available_resources if available_resources is not None else "unavailable"
-        logging.info(f"{ColorEnum.GREEN}Available tokens: {available_tokens}, Available resources: {resource_display}{ColorEnum.RESET}")
-        selected_button = await self.strategy_handler(self.buttons_info, available_tokens, available_resources)
+            resource_display = available_resources if available_resources is not None else "unavailable"
+            logging.info(f"{ColorEnum.GREEN}Available tokens: {available_tokens}, Available resources: {resource_display}{ColorEnum.RESET}")
+            selected_button = await self.strategy_handler(self.buttons_info, available_tokens, available_resources)
+        except PlaywrightTimeoutError as e:
+            logger.warning("Skills selector changed or became unavailable during selection; "
+                           "keeping rotation pending and retrying next iteration: %s", e)
+            self.available_buttons = []
+            self.buttons_info = None
+            return False
 
         turn, slot = await self.get_turn_side()
         if self._normalize_button_name(turn) != "allied":
@@ -667,7 +701,8 @@ class PVPAutomation:
             return False
 
         # use button data-skill-id or data-skill attribute to click the button
-        if not await self.safe_click(f"button[data-skill-id='{selected_button['skill_id']}']", max_attempts=3):
+        skill_id_attribute = selected_button.get("skill_id_attribute", "data-skill-id")
+        if not await self.safe_click(f"button[{skill_id_attribute}='{selected_button['skill_id']}']", max_attempts=3):
             logger.error("Failed to click skill '%s'", selected_button['skill_name'])
             return False
         logger.info(f"Used skill '{selected_button['skill_name']}'")# with cost {selected_button['cost']} and resource cost {selected_button['resource_cost']}

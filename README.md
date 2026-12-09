@@ -170,9 +170,19 @@ shorthand (case-insensitive), such as `10M`, `8B`, or `1.5M`.
   row. It does not retry consuming clicks, auto-join battles, claim loot, or
   switch bosses. Stop manually with Ctrl+C.
 - Waits at least one second between confirmed actions (`--interval`, default 1.2).
-- Holds automatic potion reloads until the response body has been read, avoiding
-  Chromium's `Network.getResponseBody: No resource with given identifier found`
-  race. Potion clicks are still never retried.
+- Potion responses are read safely: only the `use_item.php` /
+  `user_heal_potion.php` requests are intercepted. The bot fetches the response,
+  reads it, and then passes it to the page. The page reload and all other
+  traffic are never paused, which avoids Chromium's
+  `Network.getResponseBody: No resource with given identifier found` race.
+- After confirmed potion success, waits up to 3 seconds for the page's
+  automatic reload to start, or reopens the battle URL itself. It does not wait
+  for slow ads/scripts to finish loading; it polls the HP/stamina counters
+  until they increase, treating missing counters on a partially loaded page as
+  "not ready yet" until the action timeout. Potion clicks are never retried.
+  Unreadable or missing responses stop the bot.
+- Logs each potion stage: drawer, quantity, confirmation, click, request,
+  response, reload or reopen, and counter verification.
 
 From VS Code, use the **PvE Boss Bot** launch configuration, which loads `.env`
 (edit its `--battle-id` and `--target-damage` arguments first).

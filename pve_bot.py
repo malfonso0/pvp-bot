@@ -6,10 +6,11 @@ import json
 import logging
 import math
 import re
+from typing import Awaitable, Callable
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
-from playwright.async_api import Dialog, Locator, Page, Response, Route
+from playwright.async_api import Dialog, Error as PlaywrightError, Frame, Locator, Page, Response, Route
 
 from pvp_bot import PVPAutomation
 
@@ -23,6 +24,7 @@ LEGENDARY_SLASH = '.attack-btn[data-skill-id="-4"]'
 HEAL_POTION = "#usePotionBtn"
 DRAWER_OPEN = "#openBattleDrawerBtn"
 LARGE_STAMINA_POTION = '#battleDrawer .potion-use-btn[data-name="Large Stamina Potion"]'
+ACTION_ENDPOINTS = ("use_item.php", "user_heal_potion.php")
 MAX_ATTACK_FAILURES = 3
 NUMBER = r"(?:[0-9]{1,3}(?:[,\.\s\u00a0\u202f][0-9]{3})+|[0-9]+)"
 
@@ -144,6 +146,9 @@ class PVEAutomation(PVPAutomation):
         self.interval = interval
         self.timeout_ms = timeout_ms
         self.attack_failures = 0
+        self.reload_wait = 3.0
+        self._action_waiters: dict[str, asyncio.Future[tuple[bool, str]]] = {}
+        self._action_routes_page: Page | None = None
 
     @property
     def battle_page(self) -> Page:
@@ -180,41 +185,122 @@ class PVEAutomation(PVPAutomation):
             )
         return matches
 
+    def _install_action_routes(self) -> list[tuple[re.Pattern[str], Callable[[Route], Awaitable[None]]]]:
+        routes = []
+        for endpoint in ACTION_ENDPOINTS:
+            pattern = re.compile(
+                rf"^https://demonicscans\.org/(?:[^?#]*/)?{re.escape(endpoint)}(?:[?#].*)?$"
+            )
+
+            routes.append((pattern, self._action_handler(endpoint)))
+        return routes
+
+    def _action_handler(self, endpoint: str) -> Callable[[Route], Awaitable[None]]:
+        # Single-parameter handler: Playwright passes (route, request) to two-parameter ones.
+        async def handler(route: Route) -> None:
+            await self._capture_action(endpoint, route)
+        return handler
+
+    async def _ensure_action_routes(self) -> None:
+        # Only the potion endpoints are intercepted, and only once per page, so the
+        # page's reload and other traffic are never paused by the bot.
+        page = self.battle_page
+        if self._action_routes_page is page:
+            return
+        for pattern, handler in self._install_action_routes():
+            await page.route(pattern, handler)
+        self._action_routes_page = page
+
+    async def _capture_action(self, endpoint: str, route: Route) -> None:
+        waiter = self._action_waiters.get(endpoint)
+        if route.request.method != "POST" or waiter is None or waiter.done():
+            await route.fallback()
+            return
+        logger.info("%s request sent; fetching its response before the page sees it", endpoint)
+        seconds = self.timeout_ms / 1000
+        try:
+            response = await asyncio.wait_for(route.fetch(timeout=self.timeout_ms), seconds)
+            raw = await asyncio.wait_for(response.body(), seconds)
+            body = raw.decode("utf-8", errors="replace")
+        except Exception as error:
+            logger.error("%s response could not be read: %r", endpoint, error)
+            if not waiter.done():
+                waiter.set_exception(RuntimeError(
+                    f"{endpoint} response could not be read ({error!r}); "
+                    "potion may have been used; stopping without retry"
+                ))
+            try:
+                await route.abort()
+            except Exception as abort_error:
+                logger.warning("Could not abort %s request: %r", endpoint, abort_error)
+            return
+        ok, message = parse_action_response(body)
+        logger.info("%s responded HTTP %s: success=%s, message=%s",
+                    endpoint, response.status, response.ok and ok, message)
+        if not waiter.done():
+            waiter.set_result((response.ok and ok, message or f"HTTP {response.status}"))
+        # The fetched body is already decoded, so drop transfer/encoding headers.
+        headers = {
+            name: value for name, value in response.headers.items()
+            if name.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+        }
+        try:
+            await route.fulfill(status=response.status, headers=headers, body=raw)
+        except Exception as error:
+            logger.warning("Could not pass %s response back to the page: %r", endpoint, error)
+
     async def click_and_read(self, button: Locator, endpoint: str) -> tuple[bool, str]:
+        await self._ensure_action_routes()
+        logger.info("Waiting for %s button to be visible", endpoint)
         await button.wait_for(state="visible", timeout=self.timeout_ms)
-        # Never retry a consuming click: a timeout may still mean it reached the server.
-        async with self.battle_page.expect_response(
-            self._endpoint_matcher(endpoint), timeout=self.timeout_ms
-        ) as pending:
+        waiter: asyncio.Future[tuple[bool, str]] = asyncio.get_running_loop().create_future()
+        self._action_waiters[endpoint] = waiter
+        wait_seconds = 2 * self.timeout_ms / 1000 + 1
+        try:
+            # Never retry a consuming click: a timeout may still mean it reached the server.
+            logger.info("Clicking %s once", endpoint)
             await button.click(timeout=self.timeout_ms, no_wait_after=True)
-        response = await pending.value
-        ok, message = parse_action_response(await response.text())
-        return response.ok and ok, message or f"HTTP {response.status}"
+            logger.info("Clicked; waiting up to %.0f s for the %s response", wait_seconds, endpoint)
+            try:
+                return await asyncio.wait_for(waiter, wait_seconds)
+            except TimeoutError as error:
+                raise RuntimeError(
+                    f"No {endpoint} response within {wait_seconds:.0f} s; "
+                    "potion may have been used; stopping without retry"
+                ) from error
+        finally:
+            self._action_waiters.pop(endpoint, None)
 
     async def click_then_reload(self, button: Locator, endpoint: str, what: str) -> None:
-        """Heal and stamina potions reload the battle page after a successful use."""
+        """Confirm potion success, then make sure the battle page starts reloading.
+
+        Only the navigation commit is awaited: slow ads/scripts can delay load events
+        indefinitely, and wait_for_update confirms the counters afterwards anyway.
+        """
         page = self.battle_page
-        body_read = asyncio.Event()
+        committed = asyncio.Event()
 
-        async def hold_reload(route: Route) -> None:
-            if route.request.is_navigation_request() and route.request.frame == page.main_frame:
-                # A committed reload can discard the potion's response body in Chromium.
-                await body_read.wait()
-            await route.fallback()
+        def on_navigated(frame: Frame) -> None:
+            if frame == page.main_frame:
+                committed.set()
 
-        await page.route("**/*", hold_reload)
+        page.on("framenavigated", on_navigated)
         try:
-            async with page.expect_event("load", timeout=self.timeout_ms):
-                try:
-                    ok, message = await self.click_and_read(button, endpoint)
-                finally:
-                    body_read.set()
-                if not ok:
-                    raise RuntimeError(f"{what} failed: {message}")
+            ok, message = await self.click_and_read(button, endpoint)
+            if not ok:
+                raise RuntimeError(f"{what} failed: {message}")
+            logger.info("%s: %s", what, message)
+            logger.info("%s: waiting up to %.1f s for the page's automatic reload",
+                        what, self.reload_wait)
+            try:
+                await asyncio.wait_for(committed.wait(), self.reload_wait)
+                logger.info("%s: automatic reload started", what)
+            except TimeoutError:
+                logger.warning("%s: no automatic reload; reopening %s", what, page.url)
+                await page.goto(page.url, wait_until="commit", timeout=self.timeout_ms)
+                logger.info("%s: page reopened", what)
         finally:
-            body_read.set()
-            await page.unroute("**/*", hold_reload)
-        logger.info("%s: %s", what, message)
+            page.remove_listener("framenavigated", on_navigated)
 
     async def heal(self) -> None:
         await self.click_then_reload(
@@ -223,6 +309,7 @@ class PVEAutomation(PVPAutomation):
 
     async def large_stamina_potion(self) -> None:
         page = self.battle_page
+        logger.info("Preparing to use exactly 1 Large Stamina Potion")
         use_button = page.locator(LARGE_STAMINA_POTION)
         if await use_button.count() != 1:
             raise RuntimeError("No Large Stamina Potion found in Battle Consumables")
@@ -230,18 +317,22 @@ class PVEAutomation(PVPAutomation):
             raise RuntimeError("Out of Large Stamina Potions")
         # The drawer is only translated off-screen when closed, so "visible" is not enough.
         if not await page.locator("body.drawer-open").count():
+            logger.info("Opening Battle Consumables drawer")
             await page.locator(DRAWER_OPEN).click(timeout=self.timeout_ms)
             await page.locator("body.drawer-open").wait_for(timeout=self.timeout_ms)
+        logger.info("Battle Consumables drawer is open")
 
         inv_id = await use_button.get_attribute("data-inv")
         quantity = page.locator(f"#puse_{inv_id}")
         await quantity.fill("1")
         if await quantity.input_value() != "1":
             raise RuntimeError("Could not set Large Stamina Potion quantity to 1")
+        logger.info("Large Stamina Potion quantity set to 1")
 
         async def confirm(dialog: Dialog) -> None:
             # The page asks "Use 1x Large Stamina Potion? ..."; refuse anything else.
             if re.match(r"^Use 1x Large Stamina Potion\?", dialog.message):
+                logger.info("Accepting Large Stamina Potion confirmation")
                 await dialog.accept()
             else:
                 logger.error("Unexpected confirmation, cancelling: %s", dialog.message)
@@ -274,22 +365,39 @@ class PVEAutomation(PVPAutomation):
         return False
 
     async def wait_for_update(self, before: BattleState, action: str) -> None:
+        logger.info("Waiting up to %s ms for %s counter update (HP=%s, stamina=%s, damage=%s)",
+                    self.timeout_ms, action, before.hp, before.stamina, before.damage)
         deadline = asyncio.get_running_loop().time() + self.timeout_ms / 1000
+        last_unready = ""
         while asyncio.get_running_loop().time() < deadline:
-            await self.dismiss_popups()
-            state = await self.read_state()
+            try:
+                await self.dismiss_popups()
+                state = await self.read_state()
+            except (PlaywrightError, ValueError) as error:
+                if self.battle_page.is_closed():
+                    raise
+                # After a potion reload the page may be mid-navigation or partially parsed.
+                reason = str(error).splitlines()[0]
+                if reason != last_unready:
+                    logger.info("Battle page not ready yet (%s); retrying", reason)
+                    last_unready = reason
+                await asyncio.sleep(0.2)
+                continue
             if state is None:
                 return
             if action == "heal" and state.hp > before.hp:
+                logger.info("Heal confirmed: HP %s -> %s", before.hp, state.hp)
                 return
             if action == "stamina" and state.stamina > before.stamina:
+                logger.info("Stamina refill confirmed: %s -> %s", before.stamina, state.stamina)
                 return
             if action == "attack" and (
                 state.damage > before.damage or state.stamina < before.stamina
             ):
                 return
             await asyncio.sleep(0.2)
-        raise RuntimeError(f"No confirmed {action} counter update; stopping without retry")
+        detail = f" (last: {last_unready})" if last_unready else ""
+        raise RuntimeError(f"No confirmed {action} counter update{detail}; stopping without retry")
 
     async def step(self) -> bool:
         await self.dismiss_popups()

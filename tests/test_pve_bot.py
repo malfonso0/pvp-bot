@@ -5,7 +5,7 @@ import unittest
 from urllib.parse import parse_qs
 from unittest.mock import AsyncMock, patch
 
-from playwright.async_api import Response
+from playwright.async_api import Route
 
 from pve_bot import (
     BATTLE_URL, PVEAutomation, battle_id, build_parser, parse_action_response, positive_damage,
@@ -49,11 +49,11 @@ document.addEventListener('click', async e => {{
   const p = new URLSearchParams({{inv_id: btn.dataset.inv}});
   if (q > 1) p.set('qty', q);
   const raw = await (await fetch('use_item.php', {{method: 'POST', body: p.toString()}})).text();
-  if (raw.toLowerCase().includes('success')) location.reload();
+  if (raw.toLowerCase().includes('success') && window.autoReload !== false) location.reload();
 }});
 document.getElementById('usePotionBtn').onclick = async () => {{
   const data = await (await fetch('user_heal_potion.php', {{method: 'POST'}})).json();
-  if (data.status === 'success') setTimeout(() => location.reload(), 100);
+  if (data.status === 'success' && window.autoReload !== false) setTimeout(() => location.reload(), 100);
 }};
 document.querySelectorAll('.attack-btn').forEach(b => b.onclick = async () => {{
   const p = new URLSearchParams({{skill_id: b.dataset.skillId}});
@@ -134,11 +134,12 @@ class PVEBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.bot.close_browser)
         self.page = self.bot.battle_page
 
-        async def route(route):
-            request = route.request
-            if request.method != "POST":
-                await route.fulfill(content_type="text/html", body=render(self.state))
-                return
+        self.slow_scripts = False
+        self.counters_late = False
+        self.release_stalled = asyncio.Event()
+        self.addCleanup(self.release_stalled.set)
+
+        def serve(request):
             endpoint = request.url.rsplit("/", 1)[-1]
             form = {k: v[0] for k, v in parse_qs(request.post_data or "").items()}
             self.posts.append((endpoint, form))
@@ -147,8 +148,7 @@ class PVEBrowserTests(unittest.IsolatedAsyncioTestCase):
                 if not failed:
                     self.state["stamina"] += 5000 * int(form.get("qty", 1))
                     self.state["potions"] -= int(form.get("qty", 1))
-                await route.fulfill(body="Not enough items." if failed else "Item consumed successfully!")
-                return
+                return "text/plain", "Not enough items." if failed else "Item consumed successfully!"
             if not failed and endpoint == "user_heal_potion.php":
                 self.state["hp"] = 100
             elif not failed and endpoint == "damage.php":
@@ -156,7 +156,42 @@ class PVEBrowserTests(unittest.IsolatedAsyncioTestCase):
                 self.state["damage"] += 500
             body = {"status": "error" if failed else "success", "message": "test",
                     "total": self.state["damage"], "stamina": self.state["stamina"]}
-            await route.fulfill(content_type="application/json", body=json.dumps(body))
+            return "application/json", json.dumps(body)
+
+        async def route(route):
+            request = route.request
+            if request.method != "POST":
+                if request.url.endswith("/slow.js"):
+                    # Like a stuck ad/script: the page never finishes loading.
+                    await self.release_stalled.wait()
+                    return
+                slow = '<script src="/slow.js"></script>' if self.slow_scripts else ""
+                page = render(self.state) + slow
+                if self.counters_late:
+                    self.counters_late = False
+                    # Counters appear only after the page has started rendering.
+                    page = ("<script>setTimeout(() => document.body.innerHTML = "
+                            f"{json.dumps(page).replace('</', '<\\/')}, 600)</script>")
+                await route.fulfill(content_type="text/html", body=page)
+                return
+            content_type, body = serve(request)
+            await route.fulfill(content_type=content_type, body=body)
+
+        class FakeAPIResponse:
+            def __init__(self, content_type, body):
+                self.status, self.ok, self.headers = 200, True, {"content-type": content_type}
+                self._body = body
+
+            async def body(self):
+                return self._body.encode()
+
+        # route.fetch() would reach the real site; answer from the fake server instead.
+        async def fake_fetch(route, **kwargs):
+            return FakeAPIResponse(*serve(route.request))
+
+        fetch_patch = patch.object(Route, "fetch", fake_fetch)
+        fetch_patch.start()
+        self.addCleanup(fetch_patch.stop)
 
         await self.page.route("https://demonicscans.org/**", route)
         await self.page.goto("https://demonicscans.org/battle.php?id=583580382")
@@ -202,71 +237,61 @@ class PVEBrowserTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.run()
         self.assertEqual([p[0] for p in self.posts], ["use_item.php"])
 
-    async def test_potion_reload_waits_until_response_body_is_read(self):
-        original_text = Response.text
+    async def test_successful_potion_without_auto_reload_refreshes_then_attacks(self):
         for endpoint, state in (
             ("use_item.php", dict(hp=100, stamina=0)),
             ("user_heal_potion.php", dict(hp=0, stamina=200)),
         ):
             with self.subTest(endpoint=endpoint):
-                self.state.update(state)
+                self.posts.clear()
+                self.state.update(state, damage=1000)
                 await self.reload()
-                reload_requested = asyncio.Event()
-                reload_committed = asyncio.Event()
+                await self.page.evaluate("window.autoReload = false")
+                self.bot.reload_wait = 0.5
+                with patch.object(self.page, "goto", wraps=self.page.goto) as goto:
+                    self.assertTrue(await self.bot.step())
+                goto.assert_awaited_once()
+                updated = await self.bot.read_state()
+                self.assertEqual(updated.hp, 100)
+                self.assertEqual(updated.stamina, 5000 if endpoint == "use_item.php" else 200)
+                self.assertTrue(await self.bot.step())
+                self.assertEqual([p[0] for p in self.posts], [endpoint, "damage.php"])
 
-                def on_request(request):
-                    if request.is_navigation_request():
-                        reload_requested.set()
+    async def test_heal_waits_for_counters_missing_during_reload(self):
+        self.state.update(hp=0, stamina=200)
+        await self.reload()
+        self.counters_late = True
+        self.assertTrue(await asyncio.wait_for(self.bot.step(), timeout=10))
+        self.assertFalse(self.counters_late, "reload was not served")
+        self.assertEqual((await self.bot.read_state()).hp, 100)
+        self.assertEqual([p[0] for p in self.posts], ["user_heal_potion.php"])
 
-                def on_navigated(frame):
-                    if frame == self.page.main_frame:
-                        reload_committed.set()
-
-                async def delayed_text(response):
-                    if response.url.endswith("/" + endpoint):
-                        await asyncio.wait_for(reload_requested.wait(), timeout=2)
-                        # Let the automatic reload overtake Python's body read.
-                        await asyncio.sleep(0.2)
-                        self.assertFalse(
-                            reload_committed.is_set(),
-                            "Potion reload committed before its response body was read",
-                        )
-                    return await original_text(response)
-
-                self.page.on("request", on_request)
-                self.page.on("framenavigated", on_navigated)
-                try:
-                    with patch.object(Response, "text", delayed_text):
-                        self.assertTrue(await self.bot.step())
-                finally:
-                    self.page.remove_listener("request", on_request)
-                    self.page.remove_listener("framenavigated", on_navigated)
-                self.assertEqual(self.posts[-1][0], endpoint)
-                self.assertEqual(len(self.posts), 1 if endpoint == "use_item.php" else 2)
-
-    async def test_response_read_failure_stops_without_retry_or_blocking_reload(self):
+    async def test_reload_that_never_finishes_loading_does_not_hang(self):
         self.state["stamina"] = 0
         await self.reload()
-        reload_requested = asyncio.Event()
+        self.slow_scripts = True
+        with patch.object(self.page, "goto", wraps=self.page.goto) as goto:
+            self.assertTrue(await asyncio.wait_for(self.bot.step(), timeout=10))
+        goto.assert_not_awaited()
+        self.assertEqual((await self.bot.read_state()).stamina, 5000)
+        self.assertTrue(await self.bot.step())
+        self.assertEqual([p[0] for p in self.posts], ["use_item.php", "damage.php"])
 
-        def on_request(request):
-            if request.is_navigation_request():
-                reload_requested.set()
+    async def test_stalled_potion_response_stops_without_retry(self):
+        self.state["stamina"] = 0
+        await self.reload()
+        self.bot.timeout_ms = 1000
+        fetches = []
 
-        async def unreadable_text(response):
-            await asyncio.wait_for(reload_requested.wait(), timeout=2)
-            raise RuntimeError("Response body unavailable")
+        async def stalled_fetch(route, **kwargs):
+            fetches.append(route.request.url)
+            await asyncio.Event().wait()
 
-        self.page.on("request", on_request)
-        try:
-            with patch.object(Response, "text", unreadable_text):
-                with self.assertRaisesRegex(RuntimeError, "Response body unavailable"):
-                    await self.bot.step()
-        finally:
-            self.page.remove_listener("request", on_request)
-        await self.page.wait_for_load_state("load", timeout=3000)
-        await self.page.reload(timeout=3000)
-        self.assertEqual(self.posts, [("use_item.php", {"inv_id": "2"})])
+        with patch.object(Route, "fetch", stalled_fetch):
+            with self.assertRaisesRegex(RuntimeError, "use_item.php response could not be read"):
+                await asyncio.wait_for(self.bot.step(), timeout=5)
+        self.assertEqual(len(fetches), 1)
+        self.assertEqual((await self.bot.read_state()).stamina, 0)
 
     async def test_out_of_large_potions_stops_without_using_others(self):
         self.state.update(stamina=0, potions=0)

@@ -95,7 +95,8 @@ class PVPAutomation:
         """Initialize Playwright browser"""
         self.playwright = await async_playwright().start()
         self.browser = await self.playwright.chromium.launch(headless=self.headless)
-        self.page = await self.browser.new_page()
+        # no_viewport lets the page follow the window size instead of Playwright's fixed 1280x720
+        self.page = await self.browser.new_page(no_viewport=True)
 
         # Track response status codes
         async def on_response(response):

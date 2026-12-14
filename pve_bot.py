@@ -12,10 +12,9 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 from playwright.async_api import Dialog, Error as PlaywrightError, Frame, Locator, Page, Response, Route
 
-from pvp_bot import PVPAutomation
+from bot import BotAutomation
 
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 BATTLE_URL = "https://demonicscans.org/battle.php?id={id}"
@@ -128,7 +127,7 @@ def read_battle_state(html: str) -> BattleState | None:
     )
 
 
-class PVEAutomation(PVPAutomation):
+class PVEAutomation(BotAutomation):
     def __init__(
         self,
         target_damage: int,

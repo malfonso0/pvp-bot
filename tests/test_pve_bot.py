@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from playwright.async_api import Route
 
+from bot import BotAutomation
 from pve_bot import (
     BATTLE_URL, PVEAutomation, battle_id, build_parser, parse_action_response, positive_damage,
     read_battle_state,
@@ -317,21 +318,43 @@ class PVEBrowserTests(unittest.IsolatedAsyncioTestCase):
 class SharedLoginTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_signin_and_navigation_for_pvp_and_pve(self):
         for bot, destination in (
+            (BotAutomation(), "https://demonicscans.org/battle.php?id=1"),
             (PVPAutomation(), None),
+            (PVPAutomation(), "https://demonicscans.org/battle.php?id=1"),
             (PVEAutomation(1000), "https://demonicscans.org/battle.php?id=583580382"),
         ):
             with self.subTest(bot=type(bot).__name__):
                 bot.page = AsyncMock()
                 with patch.dict("os.environ", {"GAME_USERNAME": "test", "GAME_PASSWORD": "test"}):
-                    with patch("pvp_bot.asyncio.sleep", new_callable=AsyncMock):
-                        await bot.login(destination_url=destination)
+                    with patch("bot.asyncio.sleep", new_callable=AsyncMock):
+                        if destination is None:
+                            assert isinstance(bot, PVPAutomation)
+                            await bot.login()
+                        else:
+                            await bot.login(destination_url=destination)
                 self.assertEqual(
                     [call.args[0] for call in bot.page.goto.await_args_list],
-                    [bot.dashboard_url, destination or bot.pvp_url],
+                    [bot.dashboard_url, destination or "https://demonicscans.org/pvp.php"],
                 )
                 bot.page.fill.assert_any_await('input[name="email"]', "test", timeout=5000)
                 bot.page.fill.assert_any_await('input[name="password"]', "test", timeout=5000)
                 bot.page.click.assert_awaited_once_with('input[name="submit"]')
+
+    async def test_existing_session_navigates_without_credentials(self):
+        bot = BotAutomation()
+        bot.page = AsyncMock()
+        destination = "https://demonicscans.org/battle.php?id=1"
+
+        with patch.dict("os.environ", {}, clear=True):
+            with patch("bot.asyncio.sleep", new_callable=AsyncMock):
+                await bot.login(destination)
+
+        self.assertEqual(
+            [call.args[0] for call in bot.page.goto.await_args_list],
+            [bot.dashboard_url, destination],
+        )
+        bot.page.fill.assert_not_awaited()
+        bot.page.click.assert_not_awaited()
 
 
 if __name__ == "__main__":

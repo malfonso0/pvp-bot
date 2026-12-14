@@ -2,6 +2,19 @@
 
 Browser automation for Demonic Scans PvP using Playwright + BeautifulSoup.
 
+## Code Organization
+
+- [`bot.py`](bot.py): `BotAutomation` owns shared browser setup and cleanup,
+  dashboard sign-in, HTTP error tracking, HTML reads, reloads, and retrying clicks.
+- [`pvp_bot.py`](pvp_bot.py): `PVPAutomation(BotAutomation)` owns matchmaking,
+  tokens, turn handling, and skill strategies. Sign-in defaults to the PvP page.
+- [`pvp_strategies.py`](pvp_strategies.py): isolated smart-strategy classes and
+  their shared, browser-independent damage model and combat context.
+- [`pve_bot.py`](pve_bot.py): `PVEAutomation(BotAutomation)` owns boss battle
+  counters, damage targets, attacks, and potions, without inheriting PvP state.
+  Consuming actions retain their single-click confirmation flow, not shared
+  click retries.
+
 ## About The Game
 
 This bot is built for the PvP mode at:
@@ -108,6 +121,82 @@ Strategy notes:
 
 - `balanced_skills`: Rotates through allowed non-Slash skills in order for equal usage. Keeps the next skill pending and uses Slash until its token/resource costs are met and its button is visible and enabled. Slash does not advance the rotation. Full-resource requirements rely on the game's enabled state; unknown resources keep resource-dependent skills pending. Button metadata and resources are refreshed each turn.
 - `custom`: Placeholder strategy for future rules. Currently redirects to `balanced_skills`.
+- `smart_sustain`: Finish-first, then maximize resource-funded damage per action,
+  saving with Slash when a stronger skill's estimated cycle is more efficient.
+- `smart_combo`: Finish-first, then compare three-own-action poison/Focus/token
+  plans, discounting future damage by 10% per action and replanning every turn.
+
+The [Hunter skill reference](docs/hunter-skills.md) and
+[CSV cost/effect table](docs/hunter-skills.csv) record the current listed skill
+effects. They are source descriptions, not battle-verified damage guarantees.
+
+### Experimental smart strategies (Solo Hunter/Archer)
+
+```bash
+python pvp_bot.py --strategy smart_sustain
+python pvp_bot.py --strategy smart_combo
+```
+
+`balanced_skills` remains the default and its rotation is unchanged. Both smart
+strategies honor the existing allow/deny filters. Do not combine them with
+`--autoplay`: the CLI rejects that combination because site autoplay bypasses
+skill selection. With `--allow-party`, Party matches still use site autoplay;
+these strategies control only Solo matches with the Focus resource.
+
+Both strategies first avoid predicted fatal retaliation when a surviving option
+exists, then prefer an estimated non-critical finish over a critical-only
+chance. If only a critical hit could finish, they prioritize its estimated
+probability. Equivalent finishers prefer lower retaliation and token cost.
+Poison damage on a later turn is **not** treated as an immediate finish.
+
+`smart_sustain` replaces the retired greedy `smart_burst` (use the new CLI name).
+Rather than maximize one hit and get stuck alternating Slash/Back Stab, it scores
+each cast as a repeatable resource-funded cycle:
+`(skill damage + funding Slashes' damage) / (1 + funding Slash count)`.
+The funding count covers the skill's token cost at 3 tokens per Slash (rounded
+up), or its Focus requirement if that needs more actions, even when starting
+tokens are available. For currently unaffordable skills, it evaluates only the
+path of saving with Slash until that skill is usable, discounting the resulting
+cycle score by 10% per waiting action. It refuses saving paths that predict death.
+It does not search combinations of future skills. Its logged score is an
+efficiency heuristic, not a forecast of the exact next cycle's total damage.
+
+`smart_combo` retains its three-action search maximizing discounted total damage;
+unlike Sustain, it can compare sequences containing different skill casts.
+Both can use Slash to gain 3 tokens and build Focus, apply Poison Bloom, or save
+for a full-Focus Starshot. They share the damage/resource projection, which models
+25 Focus gained per action, consumption at 100, the 1.35x full-Focus boost and
+no retaliation, skill-specific crit bonuses, shield bypass, poison's 1%-max-HP
+ticks/healing reduction, and newly cast Volley's remaining rain. Existing poison
+is counted once, not added again on every refresh. Future plans stop at predicted
+death; delayed damage is conservatively omitted if the next decision is unlikely
+to be reached.
+
+The model learns a clean Slash-equivalent baseline from observed attack formulas
+for the **current match, attacker, and target**. It does not hardcode the roughly
+4,200 damage seen in earlier matches or reuse another opponent's baseline.
+Until a usable sample exists, it probes with Slash. Unobserved base critical
+damage uses a conservative 1x lower bound, explicitly identified in decision
+logs. Skill ratios combine the tree descriptions with the recorded Solo sample:
+Slash 1x, Power Slash/Deadeye 12x, Back Stab 4x, Killer Instinct 6x, Poison Bloom
+16x, Volley 20x direct, and Starshot 24x.
+
+These are experimental estimates, **not guaranteed kills or optimal plans**:
+evasion, changing equipment/passive bonuses, armor penetration, temporary buffs,
+all healing sources, and the opponent's next skill are not fully modeled.
+The latest observed turn multiplier is reused rather than guessing its schedule.
+Future incoming damage uses the largest observed opposing hit (unknown until a
+sample arrives). Previously active rain is omitted because sampled fighter
+states do not expose it; new rain is approximated over the next exchange.
+Random passive poison applications are not assumed. Later real battles should
+validate these assumptions before tuning or replacing the default.
+
+`SMART` log lines identify the strategy, target HP/shield, tokens, Focus, poison,
+chosen skill, noncrit/crit estimates, expected net damage, retaliation, score,
+and reason. Compare them with the following `COMBAT`/`BATTLE EVENT` results for
+A/B testing. Missing/inconsistent battle state causes a logged wait, not a blind
+attack. Before clicking, smart mode rechecks turn, target, HP, resources, button
+availability and costs; a failed click is not retried within that decision.
 
 Allowed buttons notes:
 
@@ -122,6 +211,27 @@ Allowed buttons notes:
 
 Bot-play logging:
 
+- The default `python pvp_bot.py` command now writes both terminal output and a
+  unique UTF-8 `logs/pvp-<timestamp>-<pid>.log` file under the project directory.
+  The absolute filename is printed at startup. Files have no terminal color
+  codes, are gitignored, and are not automatically deleted.
+- `COMBAT` lines record the game's damage, retaliation, crits, poison/rain ticks,
+  buffs/debuffs, and other battle messages once per match/event ID. Both state
+  polling and action responses are observed, including autoplay and Party
+  matches; the logger makes no extra battle requests and does not click anything.
+- File-only `BATTLE EVENT` JSON records retain the full event details/formulas,
+  including HP/shields before and after, effective costs, and side-effect data
+  when the server supplies them. `BATTLE STATE` JSON snapshots retain turn,
+  fighter resources, HP, and active effects for later cost/damage analysis.
+- `MATCH OBSERVED` and `FIGHTER` lines print each fighter's available level,
+  current/max HP, ATK, and DEF on first observation. Current match snapshots
+  expose HP but not level/ATK/DEF; missing values are explicitly `unavailable`.
+  `EXCHANGE STATS` prints the effective core/equipment attack and defense values
+  supplied with attack events, not invented match-start totals.
+- Observation can begin mid-match, and the site's initial response may contain
+  only recent history. These are first-observed stats, not guaranteed starting
+  HP. Existing running processes must be restarted to enable this logging;
+  previously unseen events cannot be reconstructed from a skill-click message.
 - A `==================== TURN | ... ====================` header shows the full `#turnMeta` text whenever it changes, including during readiness/selection rechecks. Repeated polls in the same displayed turn do not repeat the header. Headers reset each match; they reflect observed page changes, not an invented turn number (transitions between polls can be missed).
 - After opening or reusing the modal, bot-play waits for Slash to become visible and enabled before reading skills/resources. This handles delayed selector updates without advancing the rotation; a readiness timeout logs the observed turn and retries next iteration.
 - Skill buttons use live locators keyed by `data-skill-id` (or `data-skill`), so replacing or reordering the modal's DOM does not leave stale element handles. If a skill disappears during selection, a timeout is logged and selection retries next iteration without advancing the rotation.
@@ -146,7 +256,7 @@ python pve_bot.py --battle-id=583580382 --target-damage=1,920,000,000,000 --head
 Target damage accepts comma/period/space-grouped whole numbers, or `M`/`B`
 shorthand (case-insensitive), such as `10M`, `8B`, or `1.5M`.
 
-- Reuses the PvP bot's browser setup, dashboard sign-in (`GAME_USERNAME` /
+- Reuses `BotAutomation`'s browser setup, dashboard sign-in (`GAME_USERNAME` /
   `GAME_PASSWORD`), HTML reads, reload helper, and browser/Playwright cleanup.
   As with PvP, environment variables must already be set; the script does not
   automatically load `.env`. Without a successful automatic login, sign in and

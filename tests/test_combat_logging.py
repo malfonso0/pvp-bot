@@ -33,8 +33,8 @@ def battle_state():
             "content": "<b>Hunter</b> used Slash on Opponent - dealt 200 damage (opponent damage: 50).",
             "details": {
                 "kind": "attack",
-                "actor": {"name": "Hunter", "hp_before": 1000, "hp_after": 950},
-                "target": {"name": "Opponent", "hp_before": 1000, "hp_after": 800},
+                "actor": {"key": "enemy:1", "name": "Hunter", "hp_before": 1000, "hp_after": 950},
+                "target": {"key": "ally:2", "name": "Opponent", "hp_before": 1000, "hp_after": 800},
                 "skill": {"id": 0, "name": "Slash", "cost": 0},
                 "formula": {
                     "target_damage_dealt": 200, "self_damage_dealt": 50,
@@ -51,6 +51,53 @@ def battle_state():
             "details": {"kind": "passive", "formula": {"effect": "poison", "duration_full_turns": 3}},
         }],
     }
+
+
+FIGHTERS = {"Hunter": "enemy:1", "Opponent": "ally:2"}
+ROLE_STATS = {
+    ("Hunter", "attacking"): (300, 40, 100, 20),
+    ("Hunter", "defending"): (310, 45, 110, 25),
+    ("Opponent", "attacking"): (160, 35, 210, 55),
+    ("Opponent", "defending"): (150, 30, 200, 50),
+}
+BASELINE_ROWS = [
+    ["Hunter", "attacking", "300", "40", "100", "20"],
+    ["Hunter", "defending", "310", "45", "110", "25"],
+    ["Opponent", "attacking", "160", "35", "210", "55"],
+    ["Opponent", "defending", "150", "30", "200", "50"],
+]
+
+
+def attack_state(event_id, actor, target, effects=None, **formula):
+    state = battle_state()
+    for side in state["teams"].values():
+        for fighter in side["players_by_num"].values():
+            fighter["effects"] = (effects or {}).get(fighter["username"], [])
+    attacker, defender = ROLE_STATS[(actor, "attacking")], ROLE_STATS[(target, "defending")]
+    state["new_logs"] = [{
+        "id": event_id, "content": f"{actor} used Slash on {target}.",
+        "details": {
+            "kind": "attack",
+            "actor": {"key": FIGHTERS[actor], "name": actor},
+            "target": {"key": FIGHTERS[target], "name": target},
+            "formula": {
+                **dict(zip(("attack_core_effective", "equipment_attack",
+                            "attacker_defense_core_effective", "attacker_equipment_defense"), attacker)),
+                **dict(zip(("defender_attack_core_effective", "defender_equipment_attack",
+                            "defense_core_effective", "equipment_defense"), defender)),
+                **formula,
+            },
+        },
+    }]
+    return state
+
+
+def exchange_tables(logs):
+    return [record.getMessage() for record in logs.records if "EXCHANGE STATS |" in record.getMessage()]
+
+
+def table_rows(table):
+    return [[cell.strip() for cell in line.split("|")] for line in table.splitlines()[1:]]
 
 
 class CombatLoggingTests(unittest.IsolatedAsyncioTestCase):
@@ -114,13 +161,75 @@ class CombatLoggingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("pvp_bot", level="INFO") as logs:
             bot._record_battle_state("12", state)
             bot._record_battle_state("12", state)
+            bot._record_battle_state("12", attack_state(12, "Opponent", "Hunter"))
         output = "\n".join(logs.output)
         self.assertEqual(sum("MATCH OBSERVED |" in line for line in logs.output), 1)
         self.assertEqual(sum("FIGHTER |" in line for line in logs.output), 2)
         self.assertIn("(opponent) Opponent class=Warrior | level=200 HP=0/1000 ATK=0 DEF=500", output)
         self.assertIn("(your team) Hunter class=Hunter | level=unavailable HP=950/1200 ATK=unavailable DEF=unavailable", output)
-        self.assertIn("Hunter core_ATK=300 equipment_ATK=40 core_DEF=100 equipment_DEF=20", output)
-        self.assertIn("Opponent core_ATK=150 equipment_ATK=30 core_DEF=200 equipment_DEF=50", output)
+        tables = exchange_tables(logs)
+        self.assertEqual(len(tables), 1)
+        rows = table_rows(tables[0])
+        self.assertEqual(rows[0], ["Fighter", "Role", "core_ATK", "equipment_ATK", "core_DEF", "equipment_DEF"])
+        self.assertEqual(rows[2:], BASELINE_ROWS)
+        self.assertEqual(len({len(line) for line in tables[0].splitlines()[1:]}), 1)
+
+    async def test_exchange_table_skips_stat_modifiers_and_prints_once_per_match(self):
+        bot = PVPAutomation()
+        debuff = {"Hunter": [{"key": "attack_up", "kind": "buff", "turns": 1, "value": "-20%"}]}
+        with self.assertLogs("pvp_bot", level="DEBUG") as logs:
+            bot._record_battle_state("12", attack_state(10, "Hunter", "Opponent"))
+            bot._record_battle_state("12", attack_state(
+                11, "Opponent", "Hunter", attack_core_effective=128,
+                attack_skill_buff_pct=-0.2, attack_live_bonus=-32,
+            ))
+            bot._record_battle_state("12", attack_state(
+                12, "Opponent", "Hunter", effects=debuff, defender_attack_core_effective=248,
+            ))
+            bot._record_battle_state("12", attack_state(13, "Opponent", "Hunter", defender_attack_core_effective=248))
+            self.assertEqual(exchange_tables(logs), [])
+            bot._record_battle_state("12", attack_state(14, "Opponent", "Hunter"))
+            bot._record_battle_state("12", attack_state(15, "Opponent", "Hunter", attack_core_effective=999))
+            bot._record_battle_state("13", attack_state(10, "Hunter", "Opponent", attack_core_effective=301))
+            bot._record_battle_state("13", attack_state(11, "Opponent", "Hunter"))
+        messages = [record.getMessage() for record in logs.records]
+        tables = exchange_tables(logs)
+        self.assertEqual(len(tables), 2)
+        self.assertIn("match=12 log=14", tables[0])
+        self.assertIn("without attack/defense buffs or debuffs", tables[0])
+        self.assertEqual(table_rows(tables[0])[2:], BASELINE_ROWS)
+        self.assertIn("match=13 log=11", tables[1])
+        self.assertEqual(table_rows(tables[1])[2], ["Hunter", "attacking", "301", "40", "100", "20"])
+        self.assertEqual(sum("COMBAT |" in message for message in messages), 8)
+        self.assertTrue(any(
+            "BATTLE EVENT | match=12 log=15" in message and '"attack_core_effective": 999' in message
+            for message in messages
+        ))
+
+    async def test_exchange_table_prints_partial_roles_when_match_ends(self):
+        bot = PVPAutomation()
+        missing = attack_state(10, "Hunter", "Opponent")
+        missing["new_logs"][0]["details"]["formula"] = {}
+        state = attack_state(11, "Hunter", "Opponent", attack_core_effective=0, equipment_attack=None)
+        state["new_logs"][0]["details"]["actor"]["name"] = "A very long fighter name"
+        del state["new_logs"][0]["details"]["formula"]["equipment_defense"]
+        ended = attack_state(12, "Hunter", "Opponent")
+        ended["new_logs"] = []
+        ended["match"]["ended"] = True
+        with self.assertLogs("pvp_bot", level="INFO") as logs:
+            bot._record_battle_state("12", missing)
+            bot._record_battle_state("12", state)
+            self.assertEqual(exchange_tables(logs), [])
+            bot._record_battle_state("12", ended)
+            bot._record_battle_state("12", ended)
+        tables = exchange_tables(logs)
+        self.assertEqual(len(tables), 1)
+        self.assertIn("log=11", tables[0])
+        self.assertEqual(table_rows(tables[0])[2:], [
+            ["A very long fighter name", "attacking", "0", "unavailable", "100", "20"],
+            ["Opponent", "defending", "150", "30", "200", "unavailable"],
+        ])
+        self.assertEqual(len({len(line) for line in tables[0].splitlines()[1:]}), 1)
 
     async def test_failed_or_unreadable_responses_are_reported(self):
         bot = PVPAutomation()

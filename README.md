@@ -226,8 +226,15 @@ Bot-play logging:
 - `MATCH OBSERVED` and `FIGHTER` lines print each fighter's available level,
   current/max HP, ATK, and DEF on first observation. Current match snapshots
   expose HP but not level/ATK/DEF; missing values are explicitly `unavailable`.
-  `EXCHANGE STATS` prints the effective core/equipment attack and defense values
-  supplied with attack events, not invented match-start totals.
+  `EXCHANGE STATS` prints one aligned table per match with each fighter's
+  effective core/equipment attack and defense while attacking and while
+  defending; some players have different values in each role. Exchanges with
+  attack/defense buffs or debuffs (for example a skill's -20% ATK/DEF, reported
+  as `*_skill_buff_pct`/`*_live_bonus` or `attack_up`/`defense_up` effects in the
+  current or previous state) are skipped, so the table shows baseline values.
+  It prints once both roles are seen for every fighter, or at match end with
+  the roles observed so far. Missing values are `unavailable`; later
+  per-exchange values remain in file-only `BATTLE EVENT` records.
 - Observation can begin mid-match, and the site's initial response may contain
   only recent history. These are first-observed stats, not guaranteed starting
   HP. Existing running processes must be restarted to enable this logging;

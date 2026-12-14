@@ -22,6 +22,17 @@ from pvp_strategies import CombatContext, Skill, SMART_STRATEGIES, SmartStrategy
 logger = logging.getLogger(__name__)
 combat_logger = logging.getLogger(__name__ + ".combat")
 LOG_DIRECTORY = Path(__file__).resolve().parent / "logs"
+STAT_MODIFIER_EFFECTS = {"attack_up", "defense_up"}
+EXCHANGE_MODIFIER_FIELDS = (
+    "attack_live_bonus", "attack_skill_buff_pct", "attack_slot_buff_pct",
+    "defense_live_bonus", "defense_skill_buff_pct", "defense_slot_buff_pct",
+)
+EXCHANGE_STAT_FIELDS = (
+    ("actor", "attacking", ("attack_core_effective", "equipment_attack",
+                            "attacker_defense_core_effective", "attacker_equipment_defense")),
+    ("target", "defending", ("defender_attack_core_effective", "defender_equipment_attack",
+                             "defense_core_effective", "equipment_defense")),
+)
 
 
 class PlainLogFormatter(logging.Formatter):
@@ -118,6 +129,10 @@ class PVPAutomation(BotAutomation):
         self._battle_log_lock = asyncio.Lock()
         self._seen_battle_logs: dict[str, set[int]] = {}
         self._logged_match_fighters: dict[str, set[str]] = {}
+        self._logged_exchange_stats: set[str] = set()
+        self._exchange_stats: dict[str, dict[tuple[str, str], tuple[str, list[str]]]] = {}
+        self._exchange_stats_log_id: dict[str, int] = {}
+        self._stat_modified_fighters: dict[str, set[str]] = {}
         strategy_class = SMART_STRATEGIES.get(self.strategy)
         self.smart_strategy: SmartStrategy | None = strategy_class() if strategy_class else None
         self._smart_context: CombatContext | None = None
@@ -216,6 +231,17 @@ class PVPAutomation(BotAutomation):
         combat_logger.debug("BATTLE STATE | match=%s | %s", match_id, json.dumps({
             "match": match, "turn": state.get("turn"), "teams": teams,
         }, ensure_ascii=True))
+        # Effects in the previous state cover debuffs that expire before the response reports them.
+        modified = {
+            identity
+            for side, team in teams.items()
+            for slot, fighter in team.get("players_by_num", {}).items()
+            if any(effect.get("key") in STAT_MODIFIER_EFFECTS for effect in fighter.get("effects") or [])
+            for identity in (fighter.get("key") or f"{side}:{slot}", fighter.get("username"))
+            if identity
+        }
+        excluded = modified | self._stat_modified_fighters.get(match_id, set())
+        self._stat_modified_fighters[match_id] = modified
         seen = self._seen_battle_logs.setdefault(match_id, set())
         for event in events:
             if not isinstance(event, dict) or type(event.get("id")) is not int:
@@ -233,27 +259,58 @@ class PVPAutomation(BotAutomation):
                         match_id, event_id, event.get("datetime", "unavailable"), text)
             combat_logger.debug("BATTLE EVENT | match=%s log=%s | %s",
                                 match_id, event_id, json.dumps(event, ensure_ascii=True))
-            details = event.get("details") or {}
-            if details.get("kind") == "attack":
-                formula = details.get("formula") or {}
-                actor = details.get("actor") or {}
-                target = details.get("target") or {}
-                logger.info(
-                    "EXCHANGE STATS | match=%s log=%s | %s core_ATK=%s equipment_ATK=%s "
-                    "core_DEF=%s equipment_DEF=%s | %s core_ATK=%s equipment_ATK=%s "
-                    "core_DEF=%s equipment_DEF=%s",
-                    match_id, event_id, actor.get("name", "actor"),
-                    formula.get("attack_core_effective", "unavailable"),
-                    formula.get("equipment_attack", "unavailable"),
-                    formula.get("attacker_defense_core_effective", "unavailable"),
-                    formula.get("attacker_equipment_defense", "unavailable"),
-                    target.get("name", "target"),
-                    formula.get("defender_attack_core_effective", "unavailable"),
-                    formula.get("defender_equipment_attack", "unavailable"),
-                    formula.get("defense_core_effective", "unavailable"),
-                    formula.get("equipment_defense", "unavailable"),
-                )
+            self._collect_exchange_stats(match_id, event, excluded)
             seen.add(event_id)
+        if match.get("ended") is True:
+            self._log_exchange_stats(match_id)
+
+    def _collect_exchange_stats(self, match_id: str, event: dict, excluded: set[str]) -> None:
+        if match_id in self._logged_exchange_stats:
+            return
+        details = event.get("details") or {}
+        if details.get("kind") != "attack":
+            return
+        formula = details.get("formula") or {}
+        if any(formula.get(field) for field in EXCHANGE_MODIFIER_FIELDS):
+            return
+        fighters = {role: details.get(role) or {} for role in ("actor", "target")}
+        if any({fighter.get("key"), fighter.get("name")} & excluded for fighter in fighters.values()):
+            return
+        if not any(formula.get(field) is not None for _, _, names in EXCHANGE_STAT_FIELDS for field in names):
+            return
+        collected = self._exchange_stats.setdefault(match_id, {})
+        for source, role, names in EXCHANGE_STAT_FIELDS:
+            fighter = fighters[source]
+            name = " ".join(str(fighter.get("name") or source).split())
+            collected.setdefault((str(fighter.get("key") or name), role), (name, [
+                str(formula[field]) if formula.get(field) is not None else "unavailable"
+                for field in names
+            ]))
+        self._exchange_stats_log_id[match_id] = event["id"]
+        fighter_keys = {key for key, _ in collected}
+        if all((key, role) in collected for key in fighter_keys for role in ("attacking", "defending")):
+            self._log_exchange_stats(match_id)
+
+    def _log_exchange_stats(self, match_id: str) -> None:
+        collected = self._exchange_stats.get(match_id)
+        if match_id in self._logged_exchange_stats or not collected:
+            return
+        order = list(dict.fromkeys(key for key, _ in collected))
+        rows = [["Fighter", "Role", "core_ATK", "equipment_ATK", "core_DEF", "equipment_DEF"]]
+        for key in order:
+            for role in ("attacking", "defending"):
+                if (key, role) in collected:
+                    name, values = collected[(key, role)]
+                    rows.append([name, role, *values])
+        widths = [max(len(cell) for cell in column) for column in zip(*rows)]
+        lines = [" | ".join(cell.ljust(width) for cell, width in zip(row, widths)) for row in rows]
+        lines.insert(1, "-+-".join("-" * width for width in widths))
+        logger.info(
+            "EXCHANGE STATS | match=%s log=%s | without attack/defense buffs or debuffs\n%s",
+            match_id, self._exchange_stats_log_id[match_id], "\n".join(lines),
+        )
+        self._logged_exchange_stats.add(match_id)
+        self._exchange_stats.pop(match_id, None)
 
     async def login(self, destination_url: str | None = None):
         """Sign in and default to the PvP page."""

@@ -10,3 +10,8 @@ wheels/
 .venv
 .env
 logs/
+analysis/matches.pkl
+analysis/classify.json
+analysis/policies.json
+analysis/verdicts.json
+analysis/solo-battles-*.csv

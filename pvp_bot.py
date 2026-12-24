@@ -959,7 +959,7 @@ async def main():
         "--strategy",
         default="balanced_skills",
         choices=sorted(PVPAutomation.STRATEGY_HANDLERS.keys()),
-        help="balanced_skills rotates equally (default); smart_sustain prioritizes finishing then resource-funded damage per action; smart_combo prioritizes finishing then a three-action poison/Focus plan. custom redirects to balanced_skills"
+        help="balanced_skills rotates equally (default); smart_sustain prioritizes finishes and resource-funded damage; smart_combo searches a three-action poison/Focus plan; smart_deadeye opens with Deadeye; smart_volley opens with Volley against Archers/Grand Mages; custom redirects to balanced_skills"
     )
     parser.add_argument(
         "--allowed-buttons",

@@ -41,6 +41,7 @@ class CombatContext:
     focus: int
     poison_turns: int
     target_stunned: bool
+    target_class: str = ""
 
     @classmethod
     def from_snapshot(cls, snapshot: dict) -> "CombatContext":
@@ -78,6 +79,8 @@ class CombatContext:
             target_shield=number(target["shield"], "target shield"),
             tokens=whole_number(me["tokens"], "tokens"), focus=focus, poison_turns=poison_turns,
             target_stunned=any(e["key"] == "stun" and whole_number(e["turns"], "stun turns") > 0 for e in effects),
+            target_class=(target.get("advanced_class_name")
+                          if isinstance(target.get("advanced_class_name"), str) else ""),
         )
         if not context.match_id or context.hp <= 0 or context.target_hp <= 0 or context.target_max_hp <= 0:
             raise ValueError("match identity or living fighter HP is unavailable")
@@ -255,7 +258,11 @@ class SmartStrategy:
         estimates = {skill: self.estimate(context, skill, profile) for skill in candidates}
         survivors = [skill for skill in candidates if estimates[skill].retaliation < context.hp]
         candidates = survivors or candidates
-        finishers = [skill for skill in candidates if estimates[skill].finish_chance(context.target_hp) > 0]
+        finishers = [
+            skill for skill in candidates
+            if estimates[skill].noncrit >= context.target_hp
+            or (context.focus == 100 and estimates[skill].finish_chance(context.target_hp) > 0)
+        ]
         if finishers:
             skill = max(finishers, key=lambda item: (
                 estimates[item].finish_chance(context.target_hp),
@@ -385,7 +392,68 @@ class SmartSustainStrategy(SmartComboStrategy):
         return "best resource-funded damage per action (Slash saving paths; replanned next turn)"
 
 
+class SmartDeadeyeStrategy(SmartStrategy):
+    name = "smart_deadeye"
+
+    def __init__(self):
+        super().__init__()
+        self.own_attacks: set[tuple[str, str]] = set()
+
+    def observe(self, match_id: str, state: dict) -> None:
+        for event in state.get("new_logs", []):
+            details = event.get("details") or {}
+            if details.get("kind") != "attack":
+                continue
+            actor = details.get("actor") or {}
+            if actor.get("key"):
+                self.own_attacks.add((match_id, actor["key"]))
+        super().observe(match_id, state)
+
+    def choose(self, context: CombatContext, skills: list[Skill]) -> Decision | None:
+        if context.turn == 1 and (context.match_id, context.actor) not in self.own_attacks:
+            deadeye = next((skill for skill in skills if skill.name == "deadeye release"
+                            and skill.enabled and skill.affordable(context)), None)
+            if deadeye is not None:
+                return Decision(deadeye, "open with Deadeye Release; Slash next to calibrate", None, 0)
+        return super().choose(context, skills)
+
+    def score(self, context: CombatContext, skill: Skill, estimate: Estimate,
+              skills: list[Skill], profile: DamageProfile) -> float:
+        if context.focus < 100:
+            preferred = "slash"
+        elif context.tokens >= 15:
+            preferred = "piercing starshot"
+        else:
+            preferred = "slash"
+
+        affordable = {item.name for item in skills if item.enabled and item.affordable(context)}
+        if preferred in affordable:
+            return float(skill.name == preferred)
+        if "slash" in affordable:
+            return float(skill.name == "slash")
+        return estimate.expected - estimate.retaliation
+
+    def nonlethal_reason(self) -> str:
+        return "building Focus with Slash for the next banked finisher"
+
+
+class SmartVolleyStrategy(SmartDeadeyeStrategy):
+    name = "smart_volley"
+    volley_classes = {"archer", "grand mage"}
+
+    def choose(self, context: CombatContext, skills: list[Skill]) -> Decision | None:
+        if (context.turn == 1 and (context.match_id, context.actor) not in self.own_attacks
+                and context.target_class.strip().casefold() in self.volley_classes):
+            volley = next((skill for skill in skills if skill.name == "black sky volley"
+                           and skill.enabled and skill.affordable(context)), None)
+            if volley is not None:
+                return Decision(volley, "open with Black Sky Volley against this class", None, 0)
+        return super().choose(context, skills)
+
+
 SMART_STRATEGIES = {
     SmartSustainStrategy.name: SmartSustainStrategy,
     SmartComboStrategy.name: SmartComboStrategy,
+    SmartDeadeyeStrategy.name: SmartDeadeyeStrategy,
+    SmartVolleyStrategy.name: SmartVolleyStrategy,
 }

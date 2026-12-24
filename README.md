@@ -125,6 +125,10 @@ Strategy notes:
   saving with Slash when a stronger skill's estimated cycle is more efficient.
 - `smart_combo`: Finish-first, then compare three-own-action poison/Focus/token
   plans, discounting future damage by 10% per action and replanning every turn.
+- `smart_deadeye`: Open with Deadeye Release, then use Slash to save for
+  Piercing Starshot at 100 Focus and 15 or more tokens.
+- `smart_volley`: Open with Black Sky Volley against Archers and Grand Mages;
+  use the `smart_deadeye` opener against other classes.
 
 The [Hunter skill reference](docs/hunter-skills.md) and
 [CSV cost/effect table](docs/hunter-skills.csv) record the current listed skill
@@ -135,19 +139,35 @@ effects. They are source descriptions, not battle-verified damage guarantees.
 ```bash
 python pvp_bot.py --strategy smart_sustain
 python pvp_bot.py --strategy smart_combo
+python pvp_bot.py --strategy smart_deadeye
+python pvp_bot.py --strategy smart_volley
 ```
 
-`balanced_skills` remains the default and its rotation is unchanged. Both smart
+`balanced_skills` remains the default and its rotation is unchanged. All smart
 strategies honor the existing allow/deny filters. Do not combine them with
 `--autoplay`: the CLI rejects that combination because site autoplay bypasses
 skill selection. With `--allow-party`, Party matches still use site autoplay;
 these strategies control only Solo matches with the Focus resource.
 
-Both strategies first avoid predicted fatal retaliation when a surviving option
-exists, then prefer an estimated non-critical finish over a critical-only
-chance. If only a critical hit could finish, they prioritize its estimated
-probability. Equivalent finishers prefer lower retaliation and token cost.
+After calibration, all smart strategies avoid predicted fatal retaliation when
+a surviving option exists, then prefer an estimated non-critical finish.
+Only at 100 Focus do they prioritize a critical-only finish, choosing the
+highest estimated probability. Equivalent finishers prefer lower retaliation and token cost.
 Poison damage on a later turn is **not** treated as an immediate finish.
+
+`smart_deadeye` uses Deadeye Release on the first turn, then Slash to build
+Focus. At 100 Focus it uses Piercing Starshot with 15 or more tokens and
+Slash otherwise.
+Like the other Smart strategies, it still takes a modeled immediate finisher
+first. Its opening Deadeye is an intentional exception to first-turn Slash
+calibration; because Deadeye's output includes its Focus-based crit bonuses,
+the next Slash supplies the match-specific damage calibration.
+
+`smart_volley` uses Black Sky Volley as its first action against Archer and
+Grand Mage opponents, then follows the same Focus/token rotation and
+finish-first decisions as `smart_deadeye`. Against other opponent classes, it
+uses the `smart_deadeye` opener. This is an experimental matchup-specific
+strategy; validate it over a comparable Solo sample before changing defaults.
 
 `smart_sustain` replaces the retired greedy `smart_burst` (use the new CLI name).
 Rather than maximize one hit and get stuck alternating Slash/Back Stab, it scores

@@ -10,7 +10,7 @@ from playwright.async_api import Error as PlaywrightError, Locator
 from pvp_bot import PVPAutomation, main
 from pvp_strategies import (
     CombatContext, DamageProfile, Skill, SmartSustainStrategy, SmartComboStrategy,
-    SmartStrategy,
+    SmartDeadeyeStrategy, SmartVolleyStrategy, SmartStrategy,
 )
 
 
@@ -61,6 +61,7 @@ def snapshot():
                 }}},
                 "enemy": {"players_by_num": {"1": {
                     "key": "enemy:2", "user_id": 2, "username": "Opponent", "role": "Warrior",
+                    "advanced_class_name": "Archer",
                     "hp": 9000, "hp_max": 1_000_000, "shield": 0, "alive": True, "effects": [],
                 }}},
             },
@@ -94,7 +95,9 @@ class SmartDecisionTests(unittest.TestCase):
             self.assertIn("non-crit finish", decision.reason)
             # A large max HP does not turn a later poison tick into a guaranteed immediate kill.
             bloom = [Skill("slash", 0), Skill("poison bloom", 12)]
-            decision = required(strategy(kind).choose(replace(context, target_max_hp=100_000_000), bloom))
+            decision = required(strategy(kind).choose(
+                replace(context, target_hp=100_000, target_max_hp=100_000_000, focus=100), bloom
+            ))
             self.assertIn("crit-only", decision.reason)
 
     def test_both_can_save_tokens_and_focus_instead_of_spamming_stab(self):
@@ -218,6 +221,77 @@ class SmartDecisionTests(unittest.TestCase):
             self.assertEqual(decision.skill.name, "slash")
             self.assertIsNone(decision.estimate)
 
+    def test_deadeye_opener_builds_focus_and_banks_the_next_finisher(self):
+        model = SmartDeadeyeStrategy()
+        start = replace(CONTEXT, turn=1, tokens=40, focus=0)
+        opening = required(model.choose(start, SKILLS))
+        self.assertEqual(opening.skill.name, "deadeye release")
+        self.assertIsNone(opening.estimate)
+
+        model.observe("12", {"new_logs": [{
+            "id": 1, "details": {
+                "kind": "attack", "actor": {"key": CONTEXT.actor},
+                "target": {"key": CONTEXT.target}, "skill": {"name": "Deadeye Release"},
+                "formula": {"target_damage_dealt": 50_000},
+            },
+        }]})
+        calibration = required(model.choose(replace(CONTEXT, turn=3, tokens=32, focus=25), SKILLS))
+        self.assertEqual(calibration.skill.name, "slash")
+        self.assertIsNone(calibration.estimate)
+
+        model.profiles[("12", CONTEXT.actor, CONTEXT.target)] = PROFILE
+        for focus, tokens, expected in (
+            (50, 32, "slash"), (75, 35, "slash"), (100, 15, "piercing starshot"),
+            (100, 14, "slash"), (100, 8, "slash"), (100, 7, "slash"),
+        ):
+            context = replace(CONTEXT, focus=focus, tokens=tokens)
+            self.assertEqual(required(model.choose(context, SKILLS)).skill.name, expected)
+
+    def test_deadeye_strategy_keeps_finishes_and_disabled_skill_guards(self):
+        model = strategy(SmartDeadeyeStrategy)
+        finish = required(model.choose(replace(CONTEXT, focus=75, target_hp=4_000), SKILLS))
+        self.assertEqual(finish.skill.name, "slash")
+        unavailable = [replace(skill, enabled=skill.name != "piercing starshot") for skill in SKILLS]
+        decision = required(model.choose(replace(CONTEXT, focus=100, tokens=20), unavailable))
+        self.assertEqual(decision.skill.name, "slash")
+        bot = PVPAutomation(strategy="smart_deadeye")
+        self.assertIsInstance(bot.smart_strategy, SmartDeadeyeStrategy)
+        self.assertEqual(PVPAutomation().strategy, "balanced_skills")
+
+    def test_volley_opener_is_class_targeted_and_falls_back_safely(self):
+        model = SmartVolleyStrategy()
+        start = replace(CONTEXT, turn=1, tokens=40)
+        self.assertEqual(required(model.choose(start, SKILLS)).skill.name, "deadeye release")
+        self.assertEqual(
+            CombatContext.from_snapshot(snapshot()).target_class, "Archer"
+        )
+        for target_class in ("Archer", "Grand Mage", " gRaNd MaGe "):
+            with self.subTest(target_class=target_class):
+                decision = required(model.choose(replace(start, target_class=target_class), SKILLS))
+                self.assertEqual(decision.skill.name, "black sky volley")
+                self.assertIsNone(decision.estimate)
+
+        unavailable = [replace(skill, enabled=skill.name != "black sky volley") for skill in SKILLS]
+        decision = required(model.choose(replace(start, target_class="Archer"), unavailable))
+        self.assertEqual(decision.skill.name, "deadeye release")
+        model.own_attacks.add(("12", CONTEXT.actor))
+        decision = required(model.choose(replace(start, target_class="Archer"), SKILLS))
+        self.assertEqual(decision.skill.name, "slash")
+
+    def test_volley_opener_keeps_finish_and_normal_deadeye_rotation(self):
+        model = strategy(SmartVolleyStrategy)
+        finish = required(model.choose(
+            replace(CONTEXT, turn=3, target_class="Archer", target_hp=4_000), SKILLS
+        ))
+        self.assertEqual(finish.skill.name, "slash")
+
+        model.profiles[("12", CONTEXT.actor, CONTEXT.target)] = PROFILE
+        context = replace(CONTEXT, target_class="Archer", focus=100, tokens=15)
+        self.assertEqual(required(model.choose(context, SKILLS)).skill.name, "piercing starshot")
+
+        bot = PVPAutomation(strategy="smart_volley")
+        self.assertIsInstance(bot.smart_strategy, SmartVolleyStrategy)
+
     def test_known_fatal_retaliation_does_not_beat_a_surviving_finish(self):
         context = replace(CONTEXT, hp=4000, target_hp=10_000)
         for kind in (SmartSustainStrategy, SmartComboStrategy):
@@ -227,14 +301,16 @@ class SmartDecisionTests(unittest.TestCase):
                 self.assertLess(required(decision.estimate).retaliation, context.hp)
 
     def test_crit_finisher_uses_probability_not_mean_damage_as_a_guarantee(self):
-        context = replace(CONTEXT, target_hp=95_000)
+        context = replace(CONTEXT, target_hp=95_000, focus=100)
         choices = [Skill("slash", 0), Skill("power slash", 9), Skill("poison bloom", 12)]
-        for kind in (SmartSustainStrategy, SmartComboStrategy):
+        for kind in (SmartSustainStrategy, SmartComboStrategy, SmartDeadeyeStrategy, SmartVolleyStrategy):
             decision = required(strategy(kind).choose(context, choices))
             self.assertEqual(decision.skill.name, "power slash")
             self.assertIn("crit-only", decision.reason)
             self.assertLess(required(decision.estimate).noncrit, context.target_hp)
             self.assertEqual(decision.score, 0.3)
+            unfocused = required(strategy(kind).choose(replace(context, focus=0), choices))
+            self.assertNotIn("crit-only finish chance", unfocused.reason)
 
     def test_calibration_uses_formula_not_crit_focus_evasion_or_shielded_output(self):
         model = SmartSustainStrategy()
@@ -413,7 +489,7 @@ class SmartBrowserTests(unittest.IsolatedAsyncioTestCase):
 
 class SmartCliTests(unittest.IsolatedAsyncioTestCase):
     async def test_autoplay_cannot_silently_bypass_smart_selection(self):
-        for name in ("smart_sustain", "smart_combo"):
+        for name in ("smart_sustain", "smart_combo", "smart_deadeye", "smart_volley"):
             with patch("sys.argv", ["pvp_bot.py", "--strategy", name, "--autoplay"]):
                 with patch("sys.stderr", new_callable=io.StringIO) as stderr:
                     with self.assertRaises(SystemExit) as raised:

@@ -77,6 +77,10 @@ def battle_id(text: str) -> int:
     return int(text)
 
 
+def battle_ids(text: str) -> list[int]:
+    return [battle_id(part) for part in text.split(",")]
+
+
 def parse_action_response(text: str) -> tuple[bool, str]:
     """Mirror the page's lenient parsing: JSON may carry a BOM or trailing text."""
     trimmed = text.lstrip("\ufeff").strip()
@@ -424,6 +428,7 @@ class PVEAutomation(BotAutomation):
         return True
 
     async def run(self) -> None:
+        self.attack_failures = 0
         while await self.step():
             await asyncio.sleep(self.interval)
 
@@ -447,11 +452,11 @@ async def prepare_battle(bot: PVEAutomation, battle_url: str, manual_login: bool
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Automate a Demonic Scans boss battle")
+    parser = argparse.ArgumentParser(description="Automate Demonic Scans boss battles")
     parser.add_argument("--target-damage", required=True, type=positive_damage,
-                        help="Stop at this total DMG, including damage already dealt")
-    parser.add_argument("--battle-id", required=True, type=battle_id,
-                        help="Boss battle id: the number after battle.php?id=")
+                        help="Stop at this total DMG per boss, including damage already dealt")
+    parser.add_argument("--battle-id", required=True, type=battle_ids, dest="battle_ids",
+                        metavar="ID[,ID...]", help="One or more comma-separated battle IDs, fought in order")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--interval", type=float, default=1.2,
                         help="Seconds between confirmed actions (minimum 1)")
@@ -461,7 +466,6 @@ def build_parser() -> argparse.ArgumentParser:
 async def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    battle_url = BATTLE_URL.format(id=args.battle_id)
     if not math.isfinite(args.interval) or args.interval < 1:
         parser.error("--interval must be at least one second")
     automation = PVEAutomation(
@@ -471,9 +475,15 @@ async def main() -> None:
     )
     try:
         await automation.init_browser()
-        await automation.login(destination_url=battle_url)
-        await prepare_battle(automation, battle_url, manual_login=not args.headless)
-        await automation.run()
+        for index, boss_id in enumerate(args.battle_ids, start=1):
+            battle_url = BATTLE_URL.format(id=boss_id)
+            logger.info("Battle %s/%s: %s", index, len(args.battle_ids), battle_url)
+            if index == 1:
+                await automation.login(destination_url=battle_url)
+            else:
+                await automation.battle_page.goto(battle_url, wait_until="domcontentloaded")
+            await prepare_battle(automation, battle_url, manual_login=not args.headless)
+            await automation.run()
     finally:
         await automation.close_browser()
 

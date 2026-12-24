@@ -9,7 +9,7 @@ from playwright.async_api import Route
 
 from bot import BotAutomation
 from pve_bot import (
-    BATTLE_URL, PVEAutomation, battle_id, build_parser, parse_action_response, positive_damage,
+    BATTLE_URL, PVEAutomation, battle_id, battle_ids, build_parser, main, parse_action_response, positive_damage,
     read_battle_state,
 )
 from pvp_bot import PVPAutomation
@@ -106,12 +106,18 @@ class PVEParsingTests(unittest.TestCase):
     def test_battle_id_cli_builds_battle_url(self):
         args = build_parser().parse_args(
             ["--battle-id=583580382", "--target-damage=1,000", "--headless"])
-        self.assertEqual(BATTLE_URL.format(id=args.battle_id),
+        self.assertEqual(args.battle_ids, [583580382])
+        self.assertEqual(BATTLE_URL.format(id=args.battle_ids[0]),
                          "https://demonicscans.org/battle.php?id=583580382")
         self.assertEqual((args.target_damage, args.headless), (1000, True))
         for text in ("0", "abc", "583580382&x=1", "-5"):
             with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
                 battle_id(text)
+
+    def test_rejects_invalid_ids_anywhere_in_list(self):
+        for text in ("1,,2", "1, ", ",2", "1,0,2", "1,abc"):
+            with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
+                battle_ids(text)
 
     def test_dead_boss_does_not_require_player_controls(self):
         self.assertIsNone(read_battle_state('<div id="hpText">0 / 100 HP</div>'))
@@ -206,6 +212,35 @@ class PVEBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.posts, [("damage.php", {"skill_id": "-4"})])
         self.assertEqual(await self.page.locator("#monsterRewardInfoModal").count(), 0)
         self.assertIsNone(await self.page.evaluate("window.chatClosed"))
+
+    async def test_cli_finishes_each_boss_in_order_in_one_session(self):
+        events = []
+
+        async def track_battles(route):
+            if route.request.is_navigation_request():
+                boss_id = route.request.url.split("id=")[1]
+                events.append(("open", boss_id))
+                self.state.update(boss=0 if boss_id == "7" else 10000, damage=1000, stamina=200)
+            elif route.request.url.endswith("/damage.php"):
+                events.append(("attack", self.page.url.split("id=")[1]))
+            await route.fallback()
+
+        async def login(destination_url):
+            await self.page.goto(destination_url)
+
+        await self.page.route("https://demonicscans.org/**", track_battles)
+        argv = ["pve_bot.py", "--battle-id=42, 7,99", "--target-damage=1500", "--headless"]
+        with (
+            patch("sys.argv", argv),
+            patch("pve_bot.PVEAutomation", return_value=self.bot),
+            patch.object(self.bot, "init_browser"),
+            patch.object(self.bot, "login", side_effect=login) as sign_in,
+        ):
+            await main()
+        sign_in.assert_awaited_once()
+        self.assertEqual(events, [
+            ("open", "42"), ("attack", "42"), ("open", "7"), ("open", "99"), ("attack", "99"),
+        ])
 
     async def test_target_already_reached_never_heals_or_refills(self):
         self.state.update(damage=1500, hp=0, stamina=0)

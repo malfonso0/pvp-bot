@@ -251,15 +251,18 @@ Bot-play logging:
 
 ## PvE Boss Bot
 
-Run the separate boss bot with the boss battle id and a required **total**
-damage target:
+Run the separate boss bot with one or more battle IDs and a required **total
+damage target per boss**:
 
 ```powershell
 python pve_bot.py --battle-id=583580382 --target-damage=1,920,000,000,000 --headless
+python pve_bot.py --battle-id=583580382,583580383,583580384 --target-damage=10M --headless
 ```
 
-`--battle-id` is the number after `id=` in the battle URL
-(`https://demonicscans.org/battle.php?id=583580382`).
+Use the number after `id=` in the battle URL
+(`https://demonicscans.org/battle.php?id=583580382`). For multiple bosses,
+separate IDs with commas. The bot visits them in order in one browser session,
+moving on when your damage reaches the target or the boss is dead.
 Target damage accepts comma/period/space-grouped whole numbers, or `M`/`B`
 shorthand (case-insensitive), such as `10M`, `8B`, or `1.5M`.
 
@@ -282,10 +285,10 @@ shorthand (case-insensitive), such as `10M`, `8B`, or `1.5M`.
   `use_item.php` success and reload to show higher stamina. It never falls back
   to Small/Full/Adventurer potions and stops when Large potions run out.
 - At 200 stamina or more, uses Legendary Slash (`.attack-btn[data-skill-id="-4"]`).
-- Stops when the boss dies, a counter is unreadable, a heal/potion fails, a
+- Stops the entire run if a counter is unreadable, a heal/potion fails, a
   consuming action cannot be confirmed, or Legendary Slash fails 3 times in a
-  row. It does not retry consuming clicks, auto-join battles, claim loot, or
-  switch bosses. Stop manually with Ctrl+C.
+  row. It does not retry consuming clicks, auto-join battles, or claim loot.
+  Stop manually with Ctrl+C.
 - Waits at least one second between confirmed actions (`--interval`, default 1.2).
 - Potion responses are read safely: only the `use_item.php` /
   `user_heal_potion.php` requests are intercepted. The bot fetches the response,
